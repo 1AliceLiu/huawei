@@ -1,0 +1,57 @@
+name: huawei-deepstream-shadow
+services:
+  deepstream-worker:
+    image: huawei-deepstream:20261130
+    build:
+      context: ./source
+      dockerfile: deploy/deepstream/Dockerfile
+    init: true
+    restart: unless-stopped
+    stop_signal: SIGINT
+    stop_grace_period: 30s
+    command: [python3, -u, deepstream_worker.py, --sources-file, /production/huawei-rtsp.txt,
+              --calibration-file, /production/camera_regions.json, --events-db, /shadow/events.sqlite3]
+    environment:
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility,video
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["3"]
+              capabilities: [gpu]
+    shm_size: 1gb
+    ports:
+      - "127.0.0.1:18096:8000"
+    volumes:
+      - /opt/huawei-traffic/data:/production:ro
+      - ./data:/shadow
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    healthcheck:
+      test: [CMD, python3, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5).read()"]
+      interval: 30s
+      timeout: 10s
+      start_period: 120s
+      retries: 3
+    logging:
+      driver: json-file
+      options: {max-size: 10m, max-file: "3"}
+  compare:
+    image: huawei-deepstream:20261130
+    init: true
+    restart: on-failure
+    depends_on:
+      deepstream-worker:
+        condition: service_healthy
+    network_mode: host
+    user: "10001:10001"
+    entrypoint: [python3, -u, scripts/compare_deepstream.py]
+    command: [--output, /comparison, --seconds, "86400"]
+    volumes:
+      - ./comparison:/comparison
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    logging:
+      driver: json-file
+      options: {max-size: 10m, max-file: "3"}

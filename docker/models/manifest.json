@@ -1,0 +1,14 @@
+{
+  "best_b10.engine": {
+    "sha256": "8771d30661e4b5d962515781279b4b8a2e40c3b9a41d6385dc0b1429b6390c30",
+    "size": 44007140
+  },
+  "classes.json": {
+    "sha256": "8536b45c828656ac0e74cd3f4520fae2c95c876a9697dd0c55e9de5a4cb7ab30",
+    "size": 191
+  },
+  "best.pt": {
+    "sha256": "b6b843a9be8470424c6191309f2c853f3457c4561ac59991b761107c3e1ed8f2",
+    "size": 44122009
+  }
+}

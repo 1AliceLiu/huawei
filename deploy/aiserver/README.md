@@ -1,3 +1,5 @@
+> 历史部署文档：当前入口为 [docker/README.md](../../docker/README.md)，请使用仓库构建和部署方式。
+
 # aiserver 车辆事件服务
 
 服务器使用本机 SSH 配置中的 `ESGAIserver`，地址为 `192.168.1.25`。部署目录为 `/opt/huawei-traffic`，Docker Compose 项目名为 `huawei-traffic`。推理使用物理 GPU 2，容器内编号为 0。

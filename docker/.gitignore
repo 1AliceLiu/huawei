@@ -1,0 +1,12 @@
+.env
+.env.*
+!.env.example
+config/
+runtime/
+data/
+private/
+models/*
+!models/README.md
+!models/manifest.json
+legacy/
+images/

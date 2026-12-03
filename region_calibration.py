@@ -45,16 +45,18 @@ def _inside(point, polygon):
 
 
 def validate_calibration(data):
-    if not isinstance(data, dict) or set(data) != {"roi", "line", "direction", "frame_size"}:
-        raise ValueError("标定数据需要包含 ROI、计数线、方向和画面尺寸")
+    allowed = {"roi", "line", "direction", "lines", "directions", "class_roi", "frame_size"}
+    required = {"roi", "frame_size"}
+    if not isinstance(data, dict) or not required <= set(data) <= allowed:
+        raise ValueError("标定数据需要包含 ROI 和画面尺寸，以及单线或多线几何")
     size = data["frame_size"]
     if (not isinstance(size, list) or len(size) != 2
             or any(type(n) is not int or not 2 <= n <= 32768 for n in size)):
         raise ValueError("画面尺寸无效，请重新获取底图")
-    for name in ("roi", "line", "direction"):
-        points = data[name]
-        if not isinstance(points, list) or len(points) > 64:
-            raise ValueError("每个图形最多允许 64 个点")
+
+    def check_points(name, points, limit=64):
+        if not isinstance(points, list) or len(points) > limit:
+            raise ValueError(f"{name} 点数无效")
         for point in points:
             if (not isinstance(point, list) or len(point) != 2
                     or any(type(n) not in (int, float) or not math.isfinite(n) or not 0 <= n <= 1
@@ -62,8 +64,38 @@ def validate_calibration(data):
                 raise ValueError("坐标必须是画面内的有效点")
         if len({tuple(p) for p in points}) != len(points):
             raise ValueError("图形中不能有重复点")
-    roi, line, direction = data["roi"], data["line"], data["direction"]
-    if not roi and not line and not direction:
+
+    roi = data["roi"]
+    class_roi = data.get("class_roi") or []
+    line = data.get("line") or []
+    direction = data.get("direction") or []
+    lines = data.get("lines") or []
+    directions = data.get("directions") or []
+    check_points("roi", roi)
+    check_points("class_roi", class_roi)
+    check_points("line", line)
+    check_points("direction", direction)
+    if not isinstance(lines, list) or len(lines) > 16:
+        raise ValueError("终点线最多 16 条")
+    if not isinstance(directions, list) or len(directions) > 16:
+        raise ValueError("方向最多 16 条")
+    for item in lines:
+        check_points("每条终点线", item, 2)
+        if len(item) != 2:
+            raise ValueError("每条终点线需要 2 个点")
+    for item in directions:
+        check_points("每条方向", item, 2)
+        if len(item) != 2:
+            raise ValueError("每条方向需要 2 个点")
+    if lines or directions:
+        if not lines or not directions or len(lines) != len(directions):
+            raise ValueError("多条终点线需要与方向一一对应")
+    if line or direction:
+        if len(line) != 2 or len(direction) != 2:
+            raise ValueError("计数线和方向箭头都需要各画 2 个点；也可仅保存 ROI")
+    if class_roi and not roi:
+        raise ValueError("分类 ROI 需要同时保留计数 ROI")
+    if not roi and not line and not lines:
         return copy.deepcopy(data)
     if len(roi) < 3:
         raise ValueError("ROI 至少需要 3 个点")
@@ -77,33 +109,51 @@ def validate_calibration(data):
                 continue
             if _intersects(a, b, *edges[j]):
                 raise ValueError("ROI 边界不能交叉")
-    if not line and not direction:
-        return copy.deepcopy(data)
-    if len(line) != 2 or len(direction) != 2:
-        raise ValueError("计数线和方向箭头都需要各画 2 个点；也可仅保存 ROI")
-    if any(not _inside(point, roi) for point in line):
-        raise ValueError("计数线的两个端点必须位于 ROI 内")
-    # Check the whole segment, including concave polygons and boundary endpoints.
-    a, b = line
-    cuts = [0.0, 1.0]
-    dx, dy = b[0] - a[0], b[1] - a[1]
-    for c, d in edges:
-        ex, ey = d[0] - c[0], d[1] - c[1]
-        denominator = dx * ey - dy * ex
-        if abs(denominator) > 1e-9:
-            t = ((c[0] - a[0]) * ey - (c[1] - a[1]) * ex) / denominator
-            u = ((c[0] - a[0]) * dy - (c[1] - a[1]) * dx) / denominator
-            if 0 < t < 1 and 0 <= u <= 1:
-                cuts.append(t)
-    cuts.sort()
-    for left, right in zip(cuts, cuts[1:]):
-        t = (left + right) / 2
-        if not _inside([a[0] + t * dx, a[1] + t * dy], roi):
-            raise ValueError("整条计数线必须位于 ROI 内")
-    vector_end = [a[0] + direction[1][0] - direction[0][0],
-                  a[1] + direction[1][1] - direction[0][1]]
-    if abs(_cross(a, b, vector_end)) < 1e-9:
-        raise ValueError("方向箭头需要穿越计数线方向，不能与计数线平行")
+    if class_roi:
+        if len(class_roi) < 3:
+            raise ValueError("分类 ROI 至少需要 3 个点")
+        class_edges = list(zip(class_roi, class_roi[1:] + class_roi[:1]))
+        class_area = sum(a[0] * b[1] - b[0] * a[1] for a, b in class_edges)
+        if abs(class_area) < 1e-6:
+            raise ValueError("分类 ROI 面积太小，请重新绘制")
+        for i, (a, b) in enumerate(class_edges):
+            for j in range(i + 1, len(class_edges)):
+                if j == i + 1 or (i == 0 and j == len(class_edges) - 1):
+                    continue
+                if _intersects(a, b, *class_edges[j]):
+                    raise ValueError("分类 ROI 边界不能交叉")
+
+    def check_line(l, d):
+        if len(l) != 2 or len(d) != 2:
+            raise ValueError("计数线和方向箭头都需要各画 2 个点")
+        if any(not _inside(point, roi) for point in l):
+            raise ValueError("终点线的两个端点必须位于 ROI 内")
+        a, b = l
+        cuts = [0.0, 1.0]
+        dx, dy = b[0] - a[0], b[1] - a[1]
+        for c, e in edges:
+            ex, ey = e[0] - c[0], e[1] - c[1]
+            denominator = dx * ey - dy * ex
+            if abs(denominator) > 1e-9:
+                t = ((c[0] - a[0]) * ey - (c[1] - a[1]) * ex) / denominator
+                u = ((c[0] - a[0]) * dy - (c[1] - a[1]) * dx) / denominator
+                if 0 < t < 1 and 0 <= u <= 1:
+                    cuts.append(t)
+        cuts.sort()
+        for left, right in zip(cuts, cuts[1:]):
+            t = (left + right) / 2
+            if not _inside([a[0] + t * dx, a[1] + t * dy], roi):
+                raise ValueError("整条终点线必须位于 ROI 内")
+        vector_end = [a[0] + d[1][0] - d[0][0],
+                      a[1] + d[1][1] - d[0][1]]
+        if abs(_cross(a, b, vector_end)) < 1e-9:
+            raise ValueError("方向箭头需要穿越终点线方向，不能与终点线平行")
+
+    if line:
+        check_line(line, direction)
+    else:
+        for l, d in zip(lines, directions):
+            check_line(l, d)
     return copy.deepcopy(data)
 
 
@@ -199,7 +249,7 @@ class CalibrationHandlerMixin:
         self.wfile.write(body)
 
     def _calibration_index(self, path):
-        match = re.fullmatch(r"/(?:api/calibration|calibrate|calibration-frame)/(\d+)", path)
+        match = re.fullmatch(r"/(?:api/calibration|calibrate|calibration-frame|class-roi)/(\d+)", path)
         if not match or not 0 <= int(match[1]) < len(self.camera_keys):
             self._calibration_response(404, {"error": "摄像头不存在"})
             return None
@@ -208,6 +258,12 @@ class CalibrationHandlerMixin:
     def calibration_get(self, path):
         if path == "/calibration.js":
             asset, mime = "calibration.js", "text/javascript; charset=utf-8"
+        elif path == "/class-roi.js":
+            asset, mime = "class_roi.js", "text/javascript; charset=utf-8"
+        elif path.startswith("/class-roi/"):
+            if self._calibration_index(path) is None:
+                return True
+            asset, mime = "class_roi.html", "text/html; charset=utf-8"
         elif path.startswith("/calibrate/"):
             if self._calibration_index(path) is None:
                 return True

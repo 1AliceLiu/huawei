@@ -1,8 +1,10 @@
 """Per-camera tracking, ordered crossing events and a durable JSON event feed."""
-from datetime import datetime, timezone
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
 import json
 import math
 from pathlib import Path
+import re
 import sqlite3
 import threading
 import time
@@ -16,7 +18,13 @@ from ultralytics.utils import ROOT, YAML
 
 from region_calibration import calibration_matches_frame
 from stage_timing import METRICS
-from traffic_count import LineCounter
+from traffic_count import LineCounter, MultiLineCounter
+
+
+def has_counting_geometry(calibration):
+    return bool(calibration and calibration.get("roi") and (
+        (calibration.get("line") and calibration.get("direction"))
+        or (calibration.get("lines") and calibration.get("directions"))))
 
 
 class CameraTracker(BYTETracker):
@@ -26,10 +34,31 @@ class CameraTracker(BYTETracker):
         pass
 
 
+def _range_bounds(query):
+    if not {"start", "end"} & query.keys():
+        return None
+    if not {"start", "end"} <= query.keys():
+        raise ValueError("start and end are required together")
+    if any(re.search(r"[.,]\d{7}", query[key][0]) for key in ("start", "end")):
+        raise ValueError("Fractional seconds support at most six digits")
+    try:
+        values = [datetime.fromisoformat(query[key][0]) for key in ("start", "end")]
+        if any(value.utcoffset() is None for value in values) or values[0] >= values[1]:
+            raise ValueError("A timezone-aware increasing interval is required")
+        values = [value.astimezone(timezone.utc) for value in values]
+        # Stored crossings have millisecond precision; ceil both bounds preserves [start, end).
+        return tuple((value + timedelta(microseconds=(-value.microsecond) % 1000)).isoformat(
+            timespec="milliseconds") for value in values)
+    except OverflowError as error:
+        raise ValueError("Time range exceeds supported dates") from error
+
+
 class EventStore:
-    def __init__(self, path, class_names=None):
+    def __init__(self, path, class_names=None, counting_since=None):
         Path(path).parent.mkdir(parents=True, exist_ok=True)
+        self.path = Path(path).resolve()
         self.class_names = dict(class_names or {})
+        self.counting_since = counting_since
         self.lock = threading.Lock()
         self.connection = sqlite3.connect(path, check_same_thread=False)
         self.connection.execute("PRAGMA journal_mode=WAL")
@@ -39,6 +68,8 @@ class EventStore:
             sequence INTEGER NOT NULL,
             payload TEXT NOT NULL,
             UNIQUE(camera_id, sequence))""")
+        self.connection.execute("""CREATE INDEX IF NOT EXISTS idx_events_crossed_at
+            ON events(json_extract(payload,'$.crossed_at'))""")
         self.connection.commit()
         with self.connection:
             self.connection.execute("""CREATE TABLE IF NOT EXISTS vehicle_counts (
@@ -50,11 +81,16 @@ class EventStore:
             # Rebuild the derived totals on startup, including events written by an older deployment.
             self.connection.execute("BEGIN IMMEDIATE")
             self.connection.execute("DELETE FROM vehicle_counts")
-            self.connection.execute("""INSERT INTO vehicle_counts
+            where = ""
+            params = ()
+            if self.counting_since:
+                where = " WHERE json_extract(payload, '$.crossed_at') >= ?"
+                params = (self.counting_since,)
+            self.connection.execute(f"""INSERT INTO vehicle_counts
                 SELECT camera_id, json_extract(payload, '$.class_id'), json_extract(payload, '$.class_name'),
                        COUNT(*), MIN(json_extract(payload, '$.crossed_at')),
                        MAX(json_extract(payload, '$.crossed_at')), MAX(id)
-                FROM events GROUP BY camera_id, json_extract(payload, '$.class_id')""")
+                FROM events{where} GROUP BY camera_id, json_extract(payload, '$.class_id')""", params)
 
     def append(self, camera_id, events):
         if not events:
@@ -71,6 +107,8 @@ class EventStore:
                 inserted = self.connection.execute(
                     "INSERT INTO events(camera_id, sequence, payload) VALUES (?, ?, ?)",
                     (camera_id, sequence, payload))
+                if self.counting_since and event["crossed_at"] < self.counting_since:
+                    continue
                 self.connection.execute("""INSERT INTO vehicle_counts VALUES (?, ?, ?, 1, ?, ?, ?)
                     ON CONFLICT(camera_id, class_id) DO UPDATE SET
                         class_name=excluded.class_name, total=vehicle_counts.total+1,
@@ -80,9 +118,18 @@ class EventStore:
                     (camera_id, event["class_id"], event["class_name"], event["crossed_at"],
                      event["crossed_at"], inserted.lastrowid))
 
-    def counts(self, cameras):
-        with self.lock:
-            rows = self.connection.execute("SELECT * FROM vehicle_counts").fetchall()
+    def counts(self, cameras, bounds=None):
+        if bounds is None:
+            with self.lock:
+                rows = self.connection.execute("SELECT * FROM vehicle_counts").fetchall()
+        else:
+            with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True)) as reader:
+                rows = reader.execute("""SELECT camera_id, json_extract(payload,'$.class_id'),
+                    json_extract(payload,'$.class_name'), COUNT(*),
+                    MIN(json_extract(payload,'$.crossed_at')), MAX(json_extract(payload,'$.crossed_at')), MAX(id)
+                    FROM events WHERE json_extract(payload,'$.crossed_at') >= ?
+                    AND json_extract(payload,'$.crossed_at') < ?
+                    GROUP BY camera_id, json_extract(payload,'$.class_id')""", bounds).fetchall()
         result = []
         for camera_id, camera_name in cameras:
             counts = {r[1]: r for r in rows if r[0] == camera_id}
@@ -95,8 +142,13 @@ class EventStore:
                 "counts": [{"class_id": label,
                             "class_name": self.class_names[label] if label in self.class_names else counts[label][2],
                             "count": counts[label][3] if label in counts else 0} for label in classes]})
-        return {"type": "vehicle_counts", "scope": "all_time",
-                "revision": max((c["revision"] for c in result), default=0), "cameras": result}
+        scope = "since_cutover" if self.counting_since else "all_time"
+        response = {"type": "vehicle_counts", "scope": scope, "baseline": self.counting_since,
+                    "revision": max((c["revision"] for c in result), default=0), "cameras": result}
+        if bounds is not None:
+            response["scope"] = "range"
+            del response["baseline"]
+        return response
 
     def counts_push_digest(self, destination):
         with self.lock:
@@ -109,14 +161,19 @@ class EventStore:
             self.connection.execute("INSERT OR REPLACE INTO counts_push_state VALUES (?, ?)",
                                     (destination, digest))
 
-    def read(self, after, limit, camera_id=None):
+    def read(self, after, limit, camera_id=None, bounds=None):
         sql = "SELECT id, payload FROM events WHERE id > ?"
         params = [after]
         if camera_id is not None:
             sql += " AND camera_id = ?"
             params.append(camera_id)
-        with self.lock:
-            rows = self.connection.execute(sql + " ORDER BY id LIMIT ?", params + [limit + 1]).fetchall()
+        if bounds is None:
+            with self.lock:
+                rows = self.connection.execute(sql + " ORDER BY id LIMIT ?", params + [limit + 1]).fetchall()
+        else:
+            sql += " AND json_extract(payload,'$.crossed_at') >= ? AND json_extract(payload,'$.crossed_at') < ?"
+            with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True)) as reader:
+                rows = reader.execute(sql + " ORDER BY id LIMIT ?", params + list(bounds) + [limit + 1]).fetchall()
         events = [dict(json.loads(payload), event_id=event_id) for event_id, payload in rows[:limit]]
         return {"events": events, "next_after": events[-1]["event_id"] if events else after,
                 "has_more": len(rows) > limit}
@@ -127,8 +184,9 @@ class EventStore:
 
 
 class TrafficCamera:
-    def __init__(self, camera_id, name, calibration_store, event_store):
+    def __init__(self, camera_id, name, calibration_store, event_store, allow_prediction=False):
         self.camera_id, self.name = camera_id, name
+        self.allow_prediction = allow_prediction
         self.calibration_store, self.event_store = calibration_store, event_store
         self.lock = threading.Lock()
         self.tracker = CameraTracker(SimpleNamespace(**YAML.load(ROOT / "cfg/trackers/bytetrack.yaml")))
@@ -173,7 +231,7 @@ class TrafficCamera:
             calibration = None
             self.state = "calibration_error"
         else:
-            if not calibration or not calibration["line"] or not calibration["direction"]:
+            if not has_counting_geometry(calibration):
                 self.state = "needs_calibration"
             elif not calibration_matches_frame(calibration, [width, height]):
                 self.state = "frame_size_mismatch"
@@ -212,8 +270,13 @@ class TrafficCamera:
         tracks = self.tracker.update(result.boxes.cpu().numpy(), result.orig_img)
         if self.state == "active":
             if self.counter is None:
-                self.counter = LineCounter(dict(calibration, frame_size=[width, height]),
-                                           keep_history=False, min_roi_observations=2)
+                if calibration.get("lines"):
+                    self.counter = MultiLineCounter(dict(calibration, frame_size=[width, height]),
+                                                    keep_history=False, min_roi_observations=2)
+                else:
+                    self.counter = LineCounter(dict(calibration, frame_size=[width, height]),
+                                               keep_history=False, min_roi_observations=2,
+                                               allow_prediction=self.allow_prediction)
             self.counter.expire(received_at)
             boxes = result.boxes.cpu().numpy()
             for track in tracks:
@@ -229,11 +292,17 @@ class TrafficCamera:
                                              float(boxes.conf[detection_index]), quality)
                 if event:
                     chosen = event["label"]
+                    class_id, class_name = ((-1, "Unknown") if chosen is None
+                                            else (int(chosen), result.names[int(chosen)]))
                     crossed_at = datetime.fromtimestamp(event["crossing_time_s"] + self.clock_offset,
                                                         timezone.utc).isoformat(timespec="milliseconds")
                     self.pending_events.append({"time": event["crossing_time_s"], "track_id": track_id,
                         "payload": {"camera_name": self.name, "crossed_at": crossed_at,
-                                    "class_id": chosen, "class_name": result.names[chosen]}})
+                                    "class_id": class_id, "class_name": class_name,
+                                    "track_id": track_id, "tracking_epoch": event["tracking_epoch"],
+                                    "crossing_x": event["crossing_x"], "crossing_y": event["crossing_y"],
+                                    "video_time_s": event["video_time_s"],
+                                    "predicted": bool(event.get("predicted"))}})
             self._flush(received_at)
         return tracks
 
@@ -257,7 +326,7 @@ class TrafficCamera:
             state = self.state
             try:
                 saved = self.calibration_store.get(self.camera_id)
-                if not saved or not saved["line"] or not saved["direction"]:
+                if not has_counting_geometry(saved):
                     state = "needs_calibration"
                 elif age is not None and age > 2:
                     state = "stream_stale"
@@ -268,7 +337,9 @@ class TrafficCamera:
                     "tracking_resets": self.resets, "tracking_reset_reasons": dict(self.reset_reasons),
                     "last_reset_reason": self.last_reset_reason,
                     "tracking_gaps": self.gaps, "last_tracking_gap_s": self.last_gap,
-                    "pending_events": len(self.pending_events)}
+                    "pending_events": len(self.pending_events),
+                    "dedup_suppressed": self.counter.duplicates if self.counter else 0,
+                    "predicted_events": getattr(self.counter, "predictions", 0) if self.counter else 0}
 
 
 class TrafficHandlerMixin:
@@ -280,26 +351,29 @@ class TrafficHandlerMixin:
         if not url.path.startswith("/api/traffic/"):
             return False
         status, body = 200, {}
+        bounds = None
         try:
             if self.event_store is None:
                 status, body = 503, {"error": "车辆事件服务尚未启动"}
             elif url.path == "/api/traffic/cameras":
                 body = {"cameras": [camera.status() for camera in self.traffic_cameras]}
             elif url.path == "/api/traffic/counts":
-                query = parse_qs(url.query, keep_blank_values=True, max_num_fields=1)
-                if set(query) - {"camera_id"} or any(len(v) != 1 for v in query.values()):
+                query = parse_qs(url.query, keep_blank_values=True, max_num_fields=3)
+                if set(query) - {"camera_id", "start", "end"} or any(len(v) != 1 for v in query.values()):
                     raise ValueError("查询参数无效")
+                bounds = _range_bounds(query)
                 camera_id = query.get("camera_id", [None])[0]
                 cameras = [(c.camera_id, c.name) for c in self.traffic_cameras
                            if camera_id is None or c.camera_id == camera_id]
                 if camera_id is not None and not cameras:
                     status, body = 404, {"error": "摄像头不存在"}
                 else:
-                    body = self.event_store.counts(cameras)
+                    body = self.event_store.counts(cameras, bounds)
             elif url.path == "/api/traffic/events":
-                query = parse_qs(url.query, keep_blank_values=True, max_num_fields=3)
-                if set(query) - {"after", "limit", "camera_id"} or any(len(v) != 1 for v in query.values()):
+                query = parse_qs(url.query, keep_blank_values=True, max_num_fields=5)
+                if set(query) - {"after", "limit", "camera_id", "start", "end"} or any(len(v) != 1 for v in query.values()):
                     raise ValueError("查询参数无效")
+                bounds = _range_bounds(query)
                 after = int(query.get("after", ["0"])[0])
                 limit = int(query.get("limit", ["100"])[0])
                 if not 0 <= after <= 9223372036854775807 or not 1 <= limit <= 1000:
@@ -308,12 +382,15 @@ class TrafficHandlerMixin:
                 if camera_id is not None and camera_id not in {c.camera_id for c in self.traffic_cameras}:
                     status, body = 404, {"error": "摄像头不存在"}
                 else:
-                    body = self.event_store.read(after, limit, camera_id)
+                    body = self.event_store.read(after, limit, camera_id, bounds)
             else:
                 status, body = 404, {"error": "接口不存在"}
         except ValueError:
             status, body = 400, {"error": "查询参数无效"}
         except sqlite3.Error:
             status, body = 503, {"error": "事件存储暂时不可用"}
+        if status == 200 and bounds is not None:
+            body.update(scope="range", window={key: query[key][0] for key in ("start", "end")},
+                        generated_at=datetime.now(timezone.utc).isoformat(timespec="milliseconds"))
         self._calibration_response(status, body)
         return True

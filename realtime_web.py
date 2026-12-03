@@ -281,8 +281,9 @@ def grid_page(count, host_header="127.0.0.1:8000", names=None):
     host = html.escape(host, quote=True)
     cells = "".join(
         f'<section class="cam"><div class="cam-bar"><span>{html.escape(names[i] if names else f"Camera {i + 1}")}</span>'
-        f'<a href="/calibrate/{i}" target="_blank" rel="noopener">区域标定</a></div>'
-        f'<div class="video"><img alt="摄像头实时预览" src="//{host}:{base_port + 1 + i // 6}/stream/{i}"></div></section>'
+        f'<a href="/calibrate/{i}" target="_blank" rel="noopener">区域标定</a>'
+        f'<a href="/class-roi/{i}" target="_blank" rel="noopener" style="margin-left:8px">分类 ROI</a></div>'
+        f'<div class="video"><img alt="摄像头实时预览" src="//{host}:{base_port + 1 + i // 7}/stream/{i}"></div></section>'
         for i in range(count))
     return ("<!doctype html><html><head><meta charset='utf-8'><title>YOLO Multi-Cam</title><style>"
             "html,body{margin:0;background:#111}"
@@ -428,26 +429,36 @@ def draw_calibration(frame, calibration):
     roi = points(calibration["roi"])
     cv2.polylines(frame, [roi], True, (110, 231, 183), stroke, cv2.LINE_AA)
     cv2.putText(frame, "ROI", tuple(roi[0]), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (110, 231, 183), 2, cv2.LINE_AA)
-    if calibration["line"]:
-        a, b = points(calibration["line"])
-        # Draw at source scale so the finish line stays visible in the 960-pixel preview.
+    lines = calibration.get("lines") or ([calibration["line"]] if calibration.get("line") else [])
+    if lines:
         line_stroke = max(3, round(3 * scale))
-        cv2.line(frame, tuple(a), tuple(b), (0, 0, 0), line_stroke + 2 * stroke, cv2.LINE_AA)
-        cv2.line(frame, tuple(a), tuple(b), (36, 191, 251), line_stroke, cv2.LINE_AA)
         font_scale = .6 * scale
-        (tw, th), baseline = cv2.getTextSize("FINISH", cv2.FONT_HERSHEY_SIMPLEX, font_scale, stroke)
-        tx = max(0, min(w - tw - 1, int((a[0] + b[0]) / 2 - tw / 2)))
-        ty = max(th + baseline, min(h - baseline - 1, int((a[1] + b[1]) / 2 - 10 * scale)))
-        cv2.rectangle(frame, (tx, ty - th - baseline), (tx + tw, ty + baseline), (0, 0, 0), -1)
-        cv2.putText(frame, "FINISH", (tx, ty), cv2.FONT_HERSHEY_SIMPLEX,
-                    font_scale, (36, 191, 251), stroke, cv2.LINE_AA)
-        for label, point in zip(("A", "B"), (a, b)):
-            cv2.circle(frame, tuple(point), round(4 * scale), (36, 191, 251), -1)
-            cv2.putText(frame, label, tuple(point), cv2.FONT_HERSHEY_SIMPLEX, font_scale,
-                        (36, 191, 251), stroke, cv2.LINE_AA)
-    if calibration["direction"]:
-        a, b = points(calibration["direction"])
-        cv2.arrowedLine(frame, tuple(a), tuple(b), (249, 232, 103), stroke, cv2.LINE_AA, tipLength=0.2)
+        for index, line in enumerate(lines):
+            a, b = points(line)
+            cv2.line(frame, tuple(a), tuple(b), (0, 0, 0), line_stroke + 2 * stroke, cv2.LINE_AA)
+            cv2.line(frame, tuple(a), tuple(b), (36, 191, 251), line_stroke, cv2.LINE_AA)
+            label = "FINISH" if len(lines) == 1 else f"L{index + 1}"
+            (tw, th), baseline = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, font_scale, stroke)
+            tx = max(0, min(w - tw - 1, int((a[0] + b[0]) / 2 - tw / 2)))
+            ty = max(th + baseline, min(h - baseline - 1, int((a[1] + b[1]) / 2 - 10 * scale)))
+            cv2.rectangle(frame, (tx, ty - th - baseline), (tx + tw, ty + baseline), (0, 0, 0), -1)
+            cv2.putText(frame, label, (tx, ty), cv2.FONT_HERSHEY_SIMPLEX,
+                        font_scale, (36, 191, 251), stroke, cv2.LINE_AA)
+            for name, point in zip(("A", "B"), (a, b)):
+                cv2.circle(frame, tuple(point), round(4 * scale), (36, 191, 251), -1)
+                if len(lines) == 1:
+                    cv2.putText(frame, name, tuple(point), cv2.FONT_HERSHEY_SIMPLEX, font_scale,
+                                (36, 191, 251), stroke, cv2.LINE_AA)
+    directions = calibration.get("directions") or ([calibration["direction"]] if calibration.get("direction") else [])
+    palette = [(249, 232, 103), (255, 0, 255), (0, 255, 255), (255, 128, 0), (180, 105, 255)]
+    font_scale = .6 * scale
+    for index, direction in enumerate(directions):
+        a, b = points(direction)
+        color = palette[index % len(palette)] if len(directions) > 1 else (249, 232, 103)
+        cv2.arrowedLine(frame, tuple(a), tuple(b), color, stroke, cv2.LINE_AA, tipLength=0.2)
+        if len(directions) > 1:
+            cv2.putText(frame, f"D{index + 1}", (int(a[0]) + 6, int(a[1]) - 8),
+                        cv2.FONT_HERSHEY_SIMPLEX, font_scale, color, stroke, cv2.LINE_AA)
 
 
 def parse_crop(s):
@@ -601,7 +612,9 @@ def main():
     ap.add_argument("--batch-size", type=int, default=8,
                     help="每轮推理尽量凑齐的帧数")
     ap.add_argument("--batch-wait-ms", type=float, default=0,
-                    help="凑批最多等待时间；0 表示不等待")
+                    help="队列为空时等待第一帧的时间；0 表示不等待")
+    ap.add_argument("--queue-size", type=int, default=32,
+                    help="异步抽帧队列最大帧数")
     ap.add_argument("--record-dir", default="", help="带预测框的抽帧 MP4 保存目录；空表示不录像")
     ap.add_argument("--record-fps", type=float, default=0, help="录像帧率；默认跟随 --sample-fps")
     ap.add_argument("--record-segment-minutes", type=float, default=10)
@@ -609,8 +622,8 @@ def main():
     args = ap.parse_args()
     if args.sample_fps < 0:
         ap.error("--sample-fps 必须 >= 0")
-    if args.batch_size < 1 or args.batch_wait_ms < 0:
-        ap.error("--batch-size 必须 >= 1，--batch-wait-ms 必须 >= 0")
+    if args.batch_size < 1 or args.batch_wait_ms < 0 or args.queue_size < args.batch_size:
+        ap.error("--batch-size 必须 >= 1，--batch-wait-ms 必须 >= 0，--queue-size 必须 >= --batch-size")
     if args.record_fps <= 0:
         args.record_fps = args.sample_fps or 10.0
     if args.record_segment_minutes <= 0 or args.record_keep_segments < 1:
@@ -715,28 +728,55 @@ def main():
                   device=args.device, verbose=False, classes=args.classes, **prec)
     last_warn_t = 0.0
     last_timing_t = time.monotonic()
+    frame_queue = queue.Queue(maxsize=args.queue_size)
+
+    def collect_frames():
+        while not STOP.is_set():
+            added = False
+            for st in streams:
+                frame, sequence, received_at, generation = read_sample(st["reader"])
+                if frame is None or st["seen"] == sequence:
+                    continue
+                st["seen"] = sequence
+                if crop is not None:
+                    h, w = frame.shape[:2]
+                    x1f, y1f, x2f, y2f = crop
+                    frame = frame[int(y1f * h):int(y2f * h), int(x1f * w):int(x2f * w)]
+                item = (st, frame, received_at, generation)
+                try:
+                    frame_queue.put_nowait(item)
+                except queue.Full:
+                    try:
+                        frame_queue.get_nowait()
+                    except queue.Empty:
+                        pass
+                    try:
+                        frame_queue.put_nowait(item)
+                    except queue.Full:
+                        pass
+                added = True
+            if not added:
+                time.sleep(0.002)
+
+    producer = threading.Thread(target=collect_frames, daemon=True)
+    producer.start()
     if publisher:
         publisher.start()
     try:
         with torch.no_grad():
             while not STOP.is_set():
-                # 攒齐各路新帧 → 一次批量推理；画框/编码交给各路工作线程并行做
+                # 异步队列让采集/抽帧和当前批次推理重叠；每批尽量取满。
                 jobs = []
-                batch_deadline = time.monotonic() + args.batch_wait_ms / 1000
-                while not STOP.is_set():
-                    for st in streams:
-                        frame, sequence, received_at, generation = read_sample(st["reader"])
-                        if frame is None or st["seen"] == sequence:
-                            continue
-                        st["seen"] = sequence
-                        if crop is not None:
-                            h, w = frame.shape[:2]
-                            x1f, y1f, x2f, y2f = crop
-                            frame = frame[int(y1f * h):int(y2f * h), int(x1f * w):int(x2f * w)]
-                        jobs.append((st, frame, received_at, generation))
-                    if len(jobs) >= args.batch_size or time.monotonic() >= batch_deadline:
-                        break
-                    time.sleep(0.005)
+                try:
+                    timeout = args.batch_wait_ms / 1000 if args.batch_wait_ms else 0.001
+                    jobs.append(frame_queue.get(timeout=timeout))
+                    while len(jobs) < args.batch_size:
+                        try:
+                            jobs.append(frame_queue.get_nowait())
+                        except queue.Empty:
+                            break
+                except queue.Empty:
+                    pass
 
                 if jobs:
                     now = time.time()
@@ -780,6 +820,7 @@ def main():
         pass
     finally:
         STOP.set()
+        producer.join(timeout=2)
         if publisher:
             publisher.join()
         for st in streams:

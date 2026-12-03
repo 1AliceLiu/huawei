@@ -133,8 +133,9 @@ class PreviewCalibrationTests(unittest.TestCase):
                 ports = Counter(urlsplit(source).port for source in page.sources)
                 self.assertEqual(len(page.sources), count)
                 self.assertNotIn(8000, ports)
-                self.assertLessEqual(max(ports.values()), 6)
-                self.assertEqual(urlsplit(page.sources[-1]).port, 8001 + (count - 1) // 6)
+                # Shadow serves 14 cameras on two preview ports, so the group size is 7.
+                self.assertLessEqual(max(ports.values()), 7)
+                self.assertEqual(urlsplit(page.sources[-1]).port, 8001 + (count - 1) // 7)
 
     def test_camera_labels_do_not_include_credentials_or_query_tokens(self):
         self.assertEqual(cam_name("rtsp://user:password@example/2763?token=secret"), "2763")

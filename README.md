@@ -1,3 +1,15 @@
+# Huawei 车流检测与计数
+
+生产构建和部署入口：[docker/README.md](docker/README.md)。客户查询接口见 [API 文档](docs/traffic_api.md)。
+
+- 仓库根目录与 `web/`：应用代码。
+- `docker/`：生产 Dockerfile、Compose、模型、配置和持久化状态。
+- `dataset/`、`runs/`、`experiments/`、`auto_check_dataset/`：训练与数据处理。
+- `temp/`：实验产物；`logs/`：原始证据；`debug_sum/`：简明处理记录。
+- `deploy/`：旧部署参考，当前生产使用 `docker/`。
+
+## 历史训练记录
+
 rtsp://118.140.234.166:8554/dahua1001619
 
 ## 目标类

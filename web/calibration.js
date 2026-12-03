@@ -14,6 +14,7 @@ const instructions = {
 let geometry = {roi: [], line: [], direction: [], closed: false};
 let mode = 'roi';
 let background = null;
+let warm = null;
 let history = [];
 let baseline = JSON.stringify(geometry);
 let loaded = false;
@@ -153,18 +154,33 @@ document.getElementById('clear').addEventListener('click', () => {
   update();
 });
 
-async function snapshot() {
-  const response = await fetch(`/calibration-frame/${cameraIndex}`, {cache: 'no-store'});
-  if (!response.ok) throw new Error('尚无有效视频帧，请确认视频已连接后重试。');
-  const url = URL.createObjectURL(await response.blob());
-  try {
-    const image = new Image();
-    image.src = url;
-    await image.decode();
-    return image;
-  } finally {
-    URL.revokeObjectURL(url);
+async function warmStream() {
+  if (!warm) {
+    warm = new Image();
+    warm.src = `/stream/${cameraIndex}`;
   }
+  await new Promise(resolve => setTimeout(resolve, 700));
+}
+
+async function snapshot() {
+  let lastError = null;
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const response = await fetch(`/calibration-frame/${cameraIndex}`, {cache: 'no-store'});
+    if (response.ok) {
+      const url = URL.createObjectURL(await response.blob());
+      try {
+        const image = new Image();
+        image.src = url;
+        await image.decode();
+        return image;
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+    }
+    lastError = new Error('尚无有效视频帧，请确认视频已连接后重试。');
+    await new Promise(resolve => setTimeout(resolve, 400));
+  }
+  throw lastError;
 }
 
 function setBackground(image) {
@@ -177,6 +193,7 @@ document.getElementById('refresh').addEventListener('click', async () => {
   const button = document.getElementById('refresh');
   button.disabled = true;
   try {
+    await warmStream();
     const image = await snapshot();
     if (Math.abs(image.naturalWidth / image.naturalHeight / (canvas.width / canvas.height) - 1) > 0.002) {
       message('画面比例已变化，请重新打开本标定页并重新绘制。', true);
@@ -233,6 +250,7 @@ async function load() {
     const data = await response.json();
     if (!response.ok) throw new Error(data.error || '无法加载标定');
     document.getElementById('title').textContent = `${data.camera} · 区域标定`;
+    await warmStream();
     setBackground(await snapshot());
     let mismatch = false;
     if (data.calibration) {

@@ -32,5 +32,9 @@ atlas
 *.csv
 *.html
 !web/calibration.html
+!web/class_roi.html
 camera_regions.json.lock
 temp/
+
+# Production build inputs
+!docker/primary.txt

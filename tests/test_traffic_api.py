@@ -4,6 +4,8 @@ import sqlite3
 from pathlib import Path
 import tempfile
 import unittest
+import threading
+from urllib.parse import urlencode
 from unittest.mock import patch
 
 import numpy as np
@@ -89,6 +91,134 @@ class TrafficAPITests(unittest.TestCase):
         self.a = TrafficCamera("a", "cam-a", self.calibrations, self.store)
         self.b = TrafficCamera("b", "cam-b", self.calibrations, self.store)
 
+    def get_api(self, route, **query):
+        with patch.object(MJPEGHandler, "event_store", self.store), \
+                patch.object(MJPEGHandler, "traffic_cameras", [self.a, self.b]):
+            server = serve("127.0.0.1", 0)
+            try:
+                connection = http.client.HTTPConnection(*server.server_address, timeout=5)
+                connection.request("GET", "/api/traffic/" + route + ("?" + urlencode(query) if query else ""))
+                response = connection.getresponse()
+                body = json.loads(response.read())
+                connection.close()
+                return response.status, body
+            finally:
+                server.shutdown()
+                server.server_close()
+
+    def range_fixture(self):
+        for camera, timestamp, label in [
+            ("a", "2026-12-01T00:59:59.999+00:00", 0),
+            ("a", "2026-12-01T01:00:00.000+00:00", 0),
+            ("a", "2026-12-01T01:00:00.001+00:00", 1),
+            ("b", "2026-12-01T02:00:00.000+00:00", 1),
+            ("a", "2026-12-01T05:00:00.000+00:00", 0),
+        ]:
+            self.store.append(camera, [dict(stored_event(label, NAMES[label]), crossed_at=timestamp)])
+        return dict(start="2026-12-01T09:00:00+08:00", end="2026-12-01T13:00:00+08:00")
+
+    def test_range_counts_use_history_before_cutover_and_keep_cumulative_unchanged(self):
+        window = self.range_fixture()
+        self.store.close()
+        self.store = EventStore(self.path, NAMES, counting_since="2026-12-03T02:19:21+00:00")
+        # Cleanup closes the original connection; register the replacement separately.
+        self.addCleanup(self.store.close)
+        previous = self.store.counts([("a", "cam-a"), ("b", "cam-b")])
+        status, body = self.get_api("counts", **window)
+        self.assertEqual(status, 200)
+        self.assertEqual(body["scope"], "range")
+        self.assertEqual(body["window"], window)
+        self.assertIn("generated_at", body)
+        self.assertEqual(body["revision"], 4)
+        self.assertEqual([c["total"] for c in body["cameras"]], [2, 1])
+        self.assertEqual([[x["count"] for x in c["counts"]] for c in body["cameras"]], [[1, 1], [0, 1]])
+        self.assertEqual(previous, self.store.counts([("a", "cam-a"), ("b", "cam-b")]))
+        self.assertEqual(self.get_api("counts")[1], previous)
+
+    def test_range_events_paginate_by_id_with_half_open_boundaries_and_timezones(self):
+        window = self.range_fixture()
+        status, first = self.get_api("events", after=0, limit=2, **window)
+        self.assertEqual(status, 200)
+        self.assertEqual([e["event_id"] for e in first["events"]], [2, 3])
+        self.assertTrue(first["has_more"])
+        self.assertEqual(first["next_after"], 3)
+        status, second = self.get_api("events", after=first["next_after"], limit=2, **window)
+        self.assertEqual(status, 200)
+        self.assertEqual([e["event_id"] for e in second["events"]], [4])
+        self.assertFalse(second["has_more"])
+        utc = self.get_api("events", start="2026-12-01T01:00:00Z", end="2026-12-01T05:00:00Z")[1]
+        self.assertEqual(utc["events"], first["events"] + second["events"])
+        self.assertEqual(utc["events"][0]["crossed_at"], "2026-12-01T01:00:00.000+00:00")
+
+    def test_range_empty_camera_filter_and_submillisecond_boundaries(self):
+        window = self.range_fixture()
+        status, body = self.get_api("counts", camera_id="b", **window)
+        self.assertEqual(status, 200)
+        self.assertEqual(len(body["cameras"]), 1)
+        self.assertEqual(body["cameras"][0]["total"], 1)
+        status, body = self.get_api("events", camera_id="b", **window)
+        self.assertEqual(status, 200)
+        self.assertEqual([e["event_id"] for e in body["events"]], [4])
+        tiny = dict(start="2026-12-01T09:00:00.000001+08:00", end="2026-12-01T09:00:00.001001+08:00")
+        status, body = self.get_api("events", **tiny)
+        self.assertEqual(status, 200)
+        self.assertEqual([e["event_id"] for e in body["events"]], [3])
+        empty = dict(start="2026-11-30T00:00:00+08:00", end="2026-12-01T00:00:00+08:00")
+        status, body = self.get_api("counts", **empty)
+        self.assertEqual(status, 200)
+        self.assertEqual(body["revision"], 0)
+        self.assertEqual([c["total"] for c in body["cameras"]], [0, 0])
+        status, body = self.get_api("events", after=100, **empty)
+        self.assertEqual(status, 200)
+        self.assertEqual((body["events"], body["next_after"], body["has_more"]), ([], 100, False))
+
+    def test_invalid_ranges_rejected_without_changing_legacy_validation(self):
+        window = self.range_fixture()
+        invalid = [
+            dict(start=window["start"]), dict(end=window["end"]),
+            dict(start="", end=window["end"]), dict(start="not-a-time", end=window["end"]),
+            dict(start="2026-12-01T09:00:00", end=window["end"]),
+            dict(start=window["end"], end=window["start"]),
+            dict(start=window["start"], end=window["start"]),
+            dict(start="9999-12-31T23:59:59.999999-08:00", end=window["end"]),
+            dict(start=window["start"], end="9999-12-31T23:59:59.999999+00:00"),
+            dict(start="2026-12-01T09:00:00.0000001+08:00", end=window["end"]),
+            dict(start=window["start"], end="2026-12-01T13:00:00.0000001+08:00"),
+        ]
+        for endpoint in ["counts", "events"]:
+            for query in invalid:
+                with self.subTest(endpoint=endpoint, query=query):
+                    self.assertEqual(self.get_api(endpoint, **query)[0], 400)
+            self.assertEqual(self.get_api(endpoint, camera_id="missing", **window)[0], 404)
+        self.assertEqual(self.get_api("events", after=-1, **window)[0], 400)
+        self.assertEqual(self.get_api("events", limit=1001, **window)[0], 400)
+        for endpoint in ["counts", "events"]:
+            duplicated = urlencode([("start", window["start"]), ("start", window["start"]), ("end", window["end"])])
+            self.assertEqual(self.get_api(endpoint + "?" + duplicated)[0], 400)
+            self.assertEqual(self.get_api(endpoint + "?start=2026-12-01T09:00:00+08:00&end=2026-12-01T13:00:00+08:00")[0], 400)
+
+    def test_range_reader_does_not_wait_for_realtime_writer_lock_and_uses_index(self):
+        window = self.range_fixture()
+        finished = threading.Event()
+        result = []
+        def read():
+            try:
+                for endpoint in ["counts", "events"]:
+                    result.append(self.get_api(endpoint, **window))
+            finally:
+                finished.set()
+        with self.store.lock:
+            reader = threading.Thread(target=read)
+            reader.start()
+            completed = finished.wait(5)
+        reader.join(5)
+        self.assertTrue(completed, "Range reads must not acquire the realtime writer lock")
+        self.assertEqual([response[0] for response in result], [200, 200])
+        plan = self.store.connection.execute(
+            "EXPLAIN QUERY PLAN SELECT id FROM events WHERE json_extract(payload,'$.crossed_at')>=? "
+            "AND json_extract(payload,'$.crossed_at')<?", ("2026-12-01", "2026-12-02")).fetchall()
+        self.assertTrue(any("idx_events_crossed_at" in row[-1] for row in plan))
+
     def test_real_tracker_emits_one_consensus_class_per_camera(self):
         for i, y in enumerate((480, 486, 492, 498, 504, 510, 516, 522)):
             label = 1 if y >= 504 else 0
@@ -100,6 +230,9 @@ class TrafficAPITests(unittest.TestCase):
         self.assertEqual([(e["camera_id"], e["sequence"], e["class_name"]) for e in events],
                          [("a", 1, "Car"), ("b", 1, "Truck")])
         self.assertFalse({"confidence", "unknown", "class_confirmed"} & events[0].keys())
+        self.assertTrue({"track_id", "tracking_epoch", "crossing_x", "crossing_y", "predicted"} <= events[0].keys())
+        self.assertFalse(events[0]["predicted"])
+        self.assertTrue(0 <= events[0]["crossing_x"] <= 1 and 0 <= events[0]["crossing_y"] <= 1)
         counts = self.store.counts([("a", "cam-a"), ("b", "cam-b")])["cameras"]
         self.assertEqual([[v["count"] for v in c["counts"]] for c in counts], [[1, 0], [0, 1]])
 

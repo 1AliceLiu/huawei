@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>分类 ROI · 监控预览</title>
+  <style>
+    *{box-sizing:border-box}body{margin:0;background:#10151d;color:#e5edf7;font:15px/1.6 system-ui,sans-serif}
+    header{padding:18px 24px;border-bottom:1px solid #334155}h1{font-size:21px;margin:5px 0}a{color:#93c5fd}
+    main{display:grid;grid-template-columns:minmax(0,1fr) 330px;gap:20px;padding:20px;max-width:1800px;margin:auto}
+    .viewer{align-self:start;background:#05080d;border:1px solid #334155;border-radius:10px;overflow:hidden}
+    canvas{display:block;width:100%;height:auto;cursor:crosshair;touch-action:none}canvas:focus{outline:2px solid #f472b6;outline-offset:-2px}
+    aside{background:#1b2533;padding:18px;border-radius:10px}h2{font-size:16px;margin:0 0 12px}
+    button{font:inherit;color:#e5edf7;background:#26364b;border:1px solid #52647e;border-radius:6px;padding:9px 12px;cursor:pointer}
+    button:hover{background:#354a65}button:disabled{opacity:.45;cursor:default}
+    .actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
+    #save{background:#7e2258;width:100%;margin-top:18px}
+    p{margin:10px 0}.hint{color:#aabbd0;font-size:13px}
+    #status{white-space:pre-wrap;padding:12px 16px;min-height:48px;margin:0;border-top:1px solid #334155}
+    #status[data-error=true]{color:#fda4af}
+    .green{color:#6ee7b7}.orange{color:#fbbf24}.cyan{color:#67e8f9}.pink{color:#f472b6}
+    @media(max-width:850px){main{grid-template-columns:1fr;padding:12px}header{padding:12px}aside{order:2}}
+  </style>
+</head>
+<body>
+  <header><a href="/">← 返回监控预览</a><h1 id="title">分类 ROI</h1><span class="hint">只影响车型投票，不改变计数 ROI、终点线和方向。</span></header>
+  <main>
+    <section class="viewer" aria-label="分类 ROI 画面">
+      <canvas id="canvas" width="1280" height="720" tabindex="0" aria-label="在画面上点击绘制分类 ROI"></canvas>
+      <p id="status" role="status" aria-live="polite">正在加载摄像头底图…</p>
+    </section>
+    <aside>
+      <h2>绘制分类 ROI</h2>
+      <p>沿车辆类别最可靠、遮挡最少的区域依次点击，至少 3 个点，然后点“完成区域”。</p>
+      <p class="hint">品红：分类 ROI；绿色：计数 ROI；橙色：终点线；青色：方向。</p>
+      <div class="actions">
+        <button id="close-roi" disabled>完成区域</button>
+        <button id="undo" disabled>撤销</button>
+        <button id="clear" disabled>清空</button>
+      </div>
+      <button id="save" disabled>保存分类 ROI</button>
+      <p id="saved-state" class="hint">尚未加载</p>
+      <p class="hint">保存只写 shadow 的标定覆盖文件，不修改生产标定。分类 ROI 内的观测优先用于类别投票；没有分类 ROI 证据时回退到全部 ROI 观测。</p>
+    </aside>
+  </main>
+  <script src="/class-roi.js"></script>
+</body>
+</html>

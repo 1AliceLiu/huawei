@@ -1,8 +1,60 @@
 # 实时车辆类别事件 API
 
+[车辆统计查询 API 接入说明](traffic_api_customer.md)
+
+
+## 按北京时间查询车辆统计与明细
+
+可在 `/api/traffic/counts` 和 `/api/traffic/events` 中成对增加 `start`、`end`。不带这两个参数时，原累计统计、事件分页和推送行为保持不变；当前生产累计统计使用 `scope: "since_cutover"` 及原计数基线。
+
+时间必须是带时区的 ISO 8601。北京时间使用 `+08:00`，URL 中的 `+` 必须编码为 `%2B`；也可由客户端的 query 参数编码器自动编码。服务端统一转 UTC，按过线时间 `crossed_at` 查询左闭右开区间 `[start,end)`。
+
+```text
+GET /api/traffic/counts?start=2026-12-01T00:00:00%2B08:00&end=2026-12-03T00:00:00%2B08:00
+GET /api/traffic/events?start=2026-12-01T09:00:00%2B08:00&end=2026-12-01T13:00:00%2B08:00&after=0&limit=1000
+Authorization: Bearer <原token>
+```
+
+第一例表示北京时间12月1日、2日两天，结束日期为12月3日零时。两个接口都支持原 `camera_id` 筛选；先从 `/api/traffic/cameras` 获取该ID，`camera_name`（例如245）不是ID。
+
+`counts` 返回当前配置中每个cam在窗口内的累计车辆数 `total`，以及各类别数量 `counts`；无数据cam仍返回0。范围统计查询完整 `events` 表，不受累计统计切点限制，不读 `vehicle_counts` 汇总表。响应增加：
+
+```json
+{
+  "type": "vehicle_counts",
+  "scope": "range",
+  "window": {"start": "2026-12-01T09:00:00+08:00", "end": "2026-12-01T13:00:00+08:00"},
+  "generated_at": "2026-12-03T07:00:00.000+00:00",
+  "revision": 123,
+  "cameras": [{
+    "camera_id": "...", "camera_name": "245", "total": 2,
+    "counts": [{"class_id": 8, "class_name": "Private Car", "count": 2}]
+  }]
+}
+```
+
+其他已有cam字段继续保留。`revision` 是返回cam在该窗口内的最大事件ID，无匹配事件为0；范围响应不带累计 `baseline`。`window` 回显客户端带时区的边界，`generated_at` 使用UTC。
+
+`events` 返回每辆车的一条已记录过线事件，保留原事件字段和UTC `crossed_at`，并增加同样的 `scope/window/generated_at`。`after` 为上一页的 `next_after`，`limit` 为1–1000；按 `event_id` 升序分页，`has_more` 指示是否还有结果。后续页必须保持相同时间窗口和摄像头条件。无结果返回空数组、原after和has_more=false；重试同一请求不会改写数据。实时事件仍在增长，分开的统计与明细请求不承诺跨请求固定快照。
+
+缺少任一边界、未带时区、空值、非法日期、start不早于end、重复/未知参数均返回400。输入小数秒最多6位，超出返回400，避免解析器静默截断。事件以毫秒记录；更细的输入边界按相同 `[start,end)` 语义匹配已有毫秒事件。
+
+数据范围仅限当前生产事件库：最早记录为北京时间2026-12-01 17:20:40。查询更早时段的0只表示库中没有记录，不代表当时没有车辆。本次不补历史、不联查旧库；旧版与新版推理结果不能直接相加。已停用cam的历史明细仍可能出现在未按camera_id筛选的events结果中，counts按当前配置cam列表返回。
+
+范围查询使用独立只读SQLite连接，不占用实时计数的Python写锁。范围汇总可利用现有 `idx_events_crossed_at` 表达式索引；明细按event_id分页，具体索引由SQLite查询规划器选择。新库启动时使用 `CREATE INDEX IF NOT EXISTS`，保留已存在索引。
+
 `open_preview.bat` 启动的 `realtime_web.py` 同时提供预览、标定和车辆事件接口。所有源都从 `huawei-rtsp.txt` 读取，沿用当前模型。每路摄像头独立跟踪、独立排序。一辆车通过多个摄像头时，每路分别产生事件。
 
-`aiserver` 已部署相同流程，服务器 HTTPS 地址、访问凭证及运维方法见 [服务器部署说明](../deploy/aiserver/README.md)。
+生产服务从仓库 [docker/](../docker/README.md) 构建部署，使用 DeepStream/NvDCF。客户经 gateway 主动 GET 查询，沿用原 Bearer token。
+
+- 公网入口：`https://supervisor-cx5200-v5.tailb2db87.ts.net:10000`
+- 内网入口：`https://192.168.1.25:18090`
+- 接口：`/api/traffic/cameras`、`/api/traffic/counts`、`/api/traffic/events`
+- 请求头：`Authorization: Bearer <原token>`
+- 生产计数为 `scope=since_cutover`，`baseline=2026-12-03T02:19:21+00:00`；部署重建不重置基线或事件历史。
+
+以下跟踪与过线说明描述本地预览流程。生产保留现有分类 ROI、2 秒遮挡保留及预测计数开关，实际配置见 `docker/compose.yaml`。
+
 
 ## ROI 与过线规则
 
