@@ -25,14 +25,7 @@ from realtime_web import FrameHub, MJPEGHandler, STOP, _encode_worker, cam_name,
 from region_calibration import CalibrationStore, camera_key
 from stage_timing import METRICS
 from traffic_api import EventStore, TrafficCamera
-
-
-CAMERA_NAMES = {
-    "rtsp://123.136.1.10:8554/dahua/13214": "3151",
-    "rtsp://123.136.1.10:8554/dahua/13163": "3150",
-    "rtsp://123.136.1.10:8554/dahua/13162": "3149",
-    "rtsp://123.136.1.10:8554/dahua/13292": "2756",
-}
+from pcu import CAMERA_NAMES, PcuCalculator
 
 
 class PreviewHandler(MJPEGHandler):
@@ -153,6 +146,8 @@ def main():
         return result
 
     class Handler(MJPEGHandler):
+        stream_group_size = 7
+
         def do_GET(self):
             if self.path.split("?")[0] == "/health":
                 cameras = [camera_status(st) for st in streams]
@@ -218,6 +213,14 @@ def main():
     Handler.calibration_store = calibrations
     Handler.traffic_cameras = [st["traffic"] for st in streams]
     Handler.event_store = store
+    pcu_calculator = PcuCalculator()
+    missing_pcu = pcu_calculator.missing([st["name"] for st in streams])
+    if missing_pcu:
+        print(f"[pcu] WARNING missing coefficient set for camera_name: {', '.join(missing_pcu)}", flush=True)
+    missing_capacity = pcu_calculator.missing_capacity([st["name"] for st in streams])
+    if missing_capacity:
+        print(f"[vc] WARNING missing capacity mapping for camera_name: {', '.join(missing_capacity)}", flush=True)
+    Handler.pcu_calculator = pcu_calculator
     httpd = ThreadingHTTPServer(("0.0.0.0", args.port), Handler)
     httpd.daemon_threads = True
     threading.Thread(target=httpd.serve_forever, daemon=True).start()

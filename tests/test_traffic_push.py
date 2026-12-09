@@ -9,6 +9,7 @@ from urllib.error import HTTPError
 from urllib.request import ProxyHandler, Request, build_opener
 
 from traffic_api import EventStore
+from pcu import PcuCalculator
 from traffic_push import CountsPublisher
 from scripts.receive_traffic_counts import create_receiver
 
@@ -76,6 +77,24 @@ class CountsPushTests(unittest.TestCase):
         finally:
             reopened.close()
 
+    def test_publish_includes_latest_15m_metrics(self):
+        self.store.append("a", [{"class_id": 0, "class_name": "Car",
+                                 "crossed_at": "2026-12-09T10:05:00.000+00:00"}])
+        pcu = PcuCalculator(
+            camera_sets={"cam-a": "urban"},
+            coefficients={"urban": {"Car": 1.0}},
+            capacities={"cam-a": 10},
+            log=lambda *_: None,
+        )
+        publisher = CountsPublisher(
+            self.store, self.publisher.cameras, self.url, threading.Event(), "test-token",
+            pcu_calculator=pcu,
+            latest_bounds=lambda: ("2026-12-09T10:00:00.000+00:00", "2026-12-09T10:15:00.000+00:00"),
+        )
+        self.assertTrue(publisher.publish_once())
+        camera = json.loads(self.requests[-1][2])["cameras"][0]
+        self.assertEqual((camera["veh/h"], camera["pcu/h"], camera["v/c"]), (4, 4, 0.4))
+
     def test_redirect_is_not_followed_and_not_acknowledged(self):
         self.status = 307
         with self.assertRaises(HTTPError):
@@ -113,6 +132,10 @@ class CountsPushTests(unittest.TestCase):
             self.assertEqual(post(new), 201)
             self.assertEqual(post(old), 200)
             self.assertEqual(json.loads((folder / "latest.json").read_text()), new)
+            metric = json.loads(json.dumps(new))
+            metric["cameras"][0].update({"veh/h": 4, "pcu/h": 4, "v/c": 0.4})
+            self.assertEqual(post(metric), 200)
+            self.assertEqual(json.loads((folder / "latest.json").read_text()), metric)
             invalid = json.loads(json.dumps(new))
             invalid["cameras"][0]["total"] += 1
             with self.assertRaises(HTTPError) as failure:

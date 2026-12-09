@@ -17,6 +17,7 @@ from ultralytics.trackers.byte_tracker import BYTETracker
 from ultralytics.utils import ROOT, YAML
 
 from region_calibration import calibration_matches_frame
+from pcu import latest_interval_bounds
 from stage_timing import METRICS
 from traffic_count import LineCounter, MultiLineCounter
 
@@ -51,6 +52,39 @@ def _range_bounds(query):
             timespec="milliseconds") for value in values)
     except OverflowError as error:
         raise ValueError("Time range exceeds supported dates") from error
+
+
+def _latest_interval_bounds(bounds, now=None, interval_seconds=900):
+    """Last completed interval within a range, or ending at now."""
+    if bounds is None:
+        return latest_interval_bounds(now, interval_seconds)
+    start_limit, end = (datetime.fromisoformat(value) for value in bounds)
+    end_epoch = int(end.timestamp())
+    end_epoch -= end_epoch % interval_seconds
+    end_floor = datetime.fromtimestamp(end_epoch, timezone.utc)
+    start = end_floor - timedelta(seconds=interval_seconds)
+    if start < start_limit:
+        start = start_limit
+    if start >= end_floor:
+        start, end_floor = start_limit, end
+    return (start.isoformat(timespec="milliseconds"), end_floor.isoformat(timespec="milliseconds"))
+
+
+_INTERVAL_PATTERN = re.compile(r"^(\d+)(min|m|h)?$")
+
+
+def _parse_interval(value):
+    """Parse ``15min`` / ``15m`` / ``1h`` / bare minutes into seconds."""
+    if value is None:
+        return 900
+    match = _INTERVAL_PATTERN.fullmatch(value.strip().lower())
+    if not match:
+        raise ValueError("查询参数无效")
+    amount = int(match.group(1))
+    seconds = amount * (3600 if match.group(2) == "h" else 60)
+    if not 60 <= seconds <= 86400:
+        raise ValueError("查询参数无效")
+    return seconds
 
 
 class EventStore:
@@ -149,6 +183,54 @@ class EventStore:
             response["scope"] = "range"
             del response["baseline"]
         return response
+
+    def interval_counts(self, cameras, bounds, interval_seconds=900):
+        """Per-camera counts in clock-aligned intervals, with partial edges included."""
+        start, end = (datetime.fromisoformat(value) for value in bounds)
+        start_epoch = int(start.timestamp())
+        cursor = datetime.fromtimestamp(start_epoch - start_epoch % interval_seconds, timezone.utc)
+        buckets = []
+        while cursor < end:
+            bucket_end = cursor + timedelta(seconds=interval_seconds)
+            overlap_start, overlap_end = max(cursor, start), min(bucket_end, end)
+            duration = (overlap_end - overlap_start).total_seconds()
+            if duration > 0:
+                buckets.append((int(cursor.timestamp()), int(bucket_end.timestamp()), duration))
+            cursor = bucket_end
+        with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True)) as reader:
+            rows = reader.execute(f"""SELECT camera_id,
+                CAST(strftime('%s', json_extract(payload,'$.crossed_at')) AS INTEGER)
+                    / {int(interval_seconds)} * {int(interval_seconds)} AS bucket,
+                json_extract(payload,'$.class_id'),
+                json_extract(payload,'$.class_name'),
+                COUNT(*)
+                FROM events WHERE json_extract(payload,'$.crossed_at') >= ?
+                AND json_extract(payload,'$.crossed_at') < ?
+                GROUP BY camera_id, bucket, json_extract(payload,'$.class_id')""",
+                bounds).fetchall()
+        by_camera = {}
+        for camera_id, bucket, class_id, class_name, count in rows:
+            by_camera.setdefault(camera_id, {}).setdefault(bucket, {})[class_id] = (class_name, count)
+        result = []
+        for camera_id, camera_name in cameras:
+            bucket_rows = by_camera.get(camera_id, {})
+            intervals = []
+            for bucket_start, bucket_end, duration in buckets:
+                classes = bucket_rows.get(bucket_start, {})
+                labels = sorted(set(self.class_names) | set(classes))
+                counts = [{"class_id": label,
+                           "class_name": self.class_names[label] if label in self.class_names else classes[label][0],
+                           "count": classes[label][1] if label in classes else 0} for label in labels]
+                intervals.append({
+                    "start": datetime.fromtimestamp(bucket_start, timezone.utc).isoformat(timespec="milliseconds"),
+                    "end": datetime.fromtimestamp(bucket_end, timezone.utc).isoformat(timespec="milliseconds"),
+                    "duration_s": round(duration, 3),
+                    "partial": duration < interval_seconds,
+                    "total": sum(item["count"] for item in counts),
+                    "counts": counts,
+                })
+            result.append({"camera_id": camera_id, "camera_name": camera_name, "intervals": intervals})
+        return result
 
     def counts_push_digest(self, destination):
         with self.lock:
@@ -345,6 +427,59 @@ class TrafficCamera:
 class TrafficHandlerMixin:
     traffic_cameras = []
     event_store = None
+    pcu_calculator = None
+
+    def _add_pcu(self, body):
+        """Attach pcu to each camera in a counts response."""
+        calculator = self.pcu_calculator
+        for camera in body.get("cameras", []):
+            camera["pcu"] = (calculator.pcu(camera.get("camera_name"), camera.get("counts", []))
+                             if calculator is not None else 0)
+
+    def _add_latest_metrics(self, body, cameras, bounds, interval_seconds=900):
+        """Attach the latest completed interval's veh/h, pcu/h and v/c."""
+        calculator = self.pcu_calculator
+        if calculator is None:
+            return
+        if not any(calculator.capacity(camera.get("camera_name"))
+                   for camera in body.get("cameras", [])):
+            return
+        latest_bounds = _latest_interval_bounds(bounds, interval_seconds=interval_seconds)
+        series = self.event_store.interval_counts(cameras, latest_bounds, interval_seconds)
+        intervals = {item["camera_id"]: item["intervals"][0]
+                     for item in series if item["intervals"]}
+        for camera in body.get("cameras", []):
+            if not calculator.capacity(camera.get("camera_name")):
+                continue
+            interval = intervals.get(camera.get("camera_id"))
+            if interval is None:
+                continue
+            metrics = calculator.interval_metrics(camera.get("camera_name"),
+                                                  interval["counts"], interval["duration_s"])
+            camera["veh/h"] = metrics["veh/h"]
+            camera["pcu/h"] = metrics["pcu/h"]
+            camera["v/c"] = metrics["v/c"]
+
+    def _add_intervals(self, body, cameras, bounds, interval_seconds):
+        """Attach 15-minute buckets with veh/h, pcu/h and v/c."""
+        calculator = self.pcu_calculator
+        series = self.event_store.interval_counts(cameras, bounds, interval_seconds)
+        intervals_by_camera = {item["camera_id"]: item["intervals"] for item in series}
+        for camera in body.get("cameras", []):
+            name = camera.get("camera_name")
+            intervals = intervals_by_camera.get(camera.get("camera_id"), [])
+            for interval in intervals:
+                metrics = (calculator.interval_metrics(name, interval.get("counts", []),
+                                                       interval["duration_s"])
+                           if calculator is not None else
+                           {"pcu": 0, "veh/h": 0, "pcu/h": 0, "v/c": None})
+                interval["pcu"] = metrics["pcu"]
+                interval["veh/h"] = metrics["veh/h"]
+                interval["pcu/h"] = metrics["pcu/h"]
+                if metrics["v/c"] is not None:
+                    interval["v/c"] = metrics["v/c"]
+                interval.pop("counts", None)
+            camera["intervals"] = intervals
 
     def traffic_get(self):
         url = urlsplit(self.path)
@@ -358,9 +493,16 @@ class TrafficHandlerMixin:
             elif url.path == "/api/traffic/cameras":
                 body = {"cameras": [camera.status() for camera in self.traffic_cameras]}
             elif url.path == "/api/traffic/counts":
-                query = parse_qs(url.query, keep_blank_values=True, max_num_fields=3)
-                if set(query) - {"camera_id", "start", "end"} or any(len(v) != 1 for v in query.values()):
+                query = parse_qs(url.query, keep_blank_values=True, max_num_fields=5)
+                if (set(query) - {"camera_id", "start", "end", "interval", "intervals"}
+                        or any(len(v) != 1 for v in query.values())):
                     raise ValueError("查询参数无效")
+                requested = [query.get(key, [None])[0] for key in ("interval", "intervals")]
+                parsed = [_parse_interval(value) for value in requested if value is not None]
+                if len(parsed) == 2 and parsed[0] != parsed[1]:
+                    raise ValueError("查询参数无效")
+                interval_requested = bool(parsed)
+                interval_seconds = parsed[0] if parsed else 900
                 bounds = _range_bounds(query)
                 camera_id = query.get("camera_id", [None])[0]
                 cameras = [(c.camera_id, c.name) for c in self.traffic_cameras
@@ -369,6 +511,12 @@ class TrafficHandlerMixin:
                     status, body = 404, {"error": "摄像头不存在"}
                 else:
                     body = self.event_store.counts(cameras, bounds)
+                    self._add_pcu(body)
+                    self._add_latest_metrics(body, cameras, bounds, interval_seconds)
+                    if interval_requested:
+                        interval_bounds = (bounds if bounds is not None else
+                                           _latest_interval_bounds(None, interval_seconds=interval_seconds))
+                        self._add_intervals(body, cameras, interval_bounds, interval_seconds)
             elif url.path == "/api/traffic/events":
                 query = parse_qs(url.query, keep_blank_values=True, max_num_fields=5)
                 if set(query) - {"after", "limit", "camera_id", "start", "end"} or any(len(v) != 1 for v in query.values()):

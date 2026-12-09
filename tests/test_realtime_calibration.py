@@ -127,14 +127,19 @@ class PreviewCalibrationTests(unittest.TestCase):
                     self.sources.append(dict(attrs)["src"])
 
         for count in (1, 10, 18):
-            with self.subTest(cameras=count):
+            for group_size in (6, 7):
+                with self.subTest(cameras=count, group_size=group_size):
+                    page = Images()
+                    page.feed(grid_page(count, "127.0.0.1:8000", group_size=group_size))
+                    ports = Counter(urlsplit(source).port for source in page.sources)
+                    self.assertEqual(len(page.sources), count)
+                    self.assertNotIn(8000, ports)
+                    self.assertLessEqual(max(ports.values()), group_size)
+                    self.assertEqual(urlsplit(page.sources[-1]).port,
+                                     8001 + (count - 1) // group_size)
+            with self.subTest(cameras=count, group_size="default"):
                 page = Images()
                 page.feed(grid_page(count, "127.0.0.1:8000"))
-                ports = Counter(urlsplit(source).port for source in page.sources)
-                self.assertEqual(len(page.sources), count)
-                self.assertNotIn(8000, ports)
-                # Shadow serves 14 cameras on two preview ports, so the group size is 7.
-                self.assertLessEqual(max(ports.values()), 7)
                 self.assertEqual(urlsplit(page.sources[-1]).port, 8001 + (count - 1) // 7)
 
     def test_camera_labels_do_not_include_credentials_or_query_tokens(self):
@@ -182,6 +187,8 @@ class PreviewCalibrationTests(unittest.TestCase):
                         connection.request("GET", path)
                         response = connection.getresponse()
                         self.assertEqual(response.status, 200)
+                        if path == "/":
+                            self.assertEqual(response.getheader("Cache-Control"), "no-store")
                         self.assertIn(expected, response.read())
                         connection.close()
             finally:

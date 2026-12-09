@@ -37,6 +37,7 @@ from region_calibration import (
 )
 from stage_timing import METRICS
 from traffic_api import EventStore, TrafficCamera, TrafficHandlerMixin
+from pcu import CAMERA_NAMES, PcuCalculator
 from video_recorder import VideoRecorder
 from traffic_push import CountsPublisher
 
@@ -272,7 +273,7 @@ def read_sample(reader):
         return frame, reader.n, reader.received_at, reader.generation
 
 
-def grid_page(count, host_header="127.0.0.1:8000", names=None):
+def grid_page(count, host_header="127.0.0.1:8000", names=None, group_size=7):
     host, _, port = host_header.partition(":")
     try:
         base_port = int(port or 8000)
@@ -283,7 +284,7 @@ def grid_page(count, host_header="127.0.0.1:8000", names=None):
         f'<section class="cam"><div class="cam-bar"><span>{html.escape(names[i] if names else f"Camera {i + 1}")}</span>'
         f'<a href="/calibrate/{i}" target="_blank" rel="noopener">区域标定</a>'
         f'<a href="/class-roi/{i}" target="_blank" rel="noopener" style="margin-left:8px">分类 ROI</a></div>'
-        f'<div class="video"><img alt="摄像头实时预览" src="//{host}:{base_port + 1 + i // 7}/stream/{i}"></div></section>'
+        f'<div class="video"><img alt="摄像头实时预览" src="//{host}:{base_port + 1 + i // group_size}/stream/{i}"></div></section>'
         for i in range(count))
     return ("<!doctype html><html><head><meta charset='utf-8'><title>YOLO Multi-Cam</title><style>"
             "html,body{margin:0;background:#111}"
@@ -488,6 +489,8 @@ class MJPEGHandler(TrafficHandlerMixin, CalibrationHandlerMixin, BaseHTTPRequest
     hubs = []
     names = []
     camera_keys = []
+    # Browsers cap concurrent connections per origin; keep each stream group below it.
+    stream_group_size = 6
 
     def log_message(self, *args):
         pass
@@ -517,10 +520,12 @@ class MJPEGHandler(TrafficHandlerMixin, CalibrationHandlerMixin, BaseHTTPRequest
         if self.calibration_get(path):
             return
         if path in ("/", "/index.html"):
-            body = grid_page(len(self.hubs), self.headers.get("Host", "127.0.0.1:8000"), self.names).encode("utf-8")
+            body = grid_page(len(self.hubs), self.headers.get("Host", "127.0.0.1:8000"),
+                             self.names, self.stream_group_size).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(body)
         elif path == "/snapshot" or path.startswith("/snapshot/"):
@@ -677,15 +682,23 @@ def main():
 
     streams = []
     event_store = EventStore(args.events_db, model.names)
-    publisher = (CountsPublisher(event_store, [(camera_key(u, crop), cam_name(str(u))) for u in urls],
-                                 args.counts_webhook_url, STOP, os.environ.get("COUNTS_WEBHOOK_TOKEN", ""))
+    pcu_calculator = PcuCalculator()
+    missing_pcu = pcu_calculator.missing([cam_name(str(u)) for u in urls])
+    if missing_pcu:
+        print(f"[pcu] WARNING missing coefficient set for camera_name: {', '.join(missing_pcu)}", flush=True)
+    missing_capacity = pcu_calculator.missing_capacity([cam_name(str(u)) for u in urls])
+    if missing_capacity:
+        print(f"[vc] WARNING missing capacity mapping for camera_name: {', '.join(missing_capacity)}", flush=True)
+    publisher = (CountsPublisher(event_store, [(camera_key(u, crop), CAMERA_NAMES.get(str(u), cam_name(str(u)))) for u in urls],
+                                 args.counts_webhook_url, STOP, os.environ.get("COUNTS_WEBHOOK_TOKEN", ""),
+                                 pcu_calculator=pcu_calculator)
                  if args.counts_webhook_url else None)
     for u in urls:
         reader = (AVStreamReader(u, hwaccel=hwaccel, sample_fps=args.sample_fps)
                   if backend == "av" else StreamReader(u, sample_fps=args.sample_fps))
         hub = FrameHub(quality=args.jpeg_quality)
         hub.set(placeholder("等待视频流..."))
-        name = cam_name(str(u))
+        name = CAMERA_NAMES.get(str(u), cam_name(str(u)))
         st = {"url": u, "reader": reader, "hub": hub, "seen": -1,
               "camera_key": camera_key(u, crop), "calibration_store": calibration_store,
               "fps": 0.0, "t_prev": time.time(), "q": queue.Queue(maxsize=1),
@@ -704,6 +717,7 @@ def main():
     MJPEGHandler.calibration_store = calibration_store
     MJPEGHandler.traffic_cameras = [s["traffic"] for s in streams]
     MJPEGHandler.event_store = event_store
+    MJPEGHandler.pcu_calculator = pcu_calculator
     try:
         httpd = serve(args.host, args.port)
     except OSError as e:
@@ -719,7 +733,8 @@ def main():
             print(f"[提示] 端口 {args.port + off} 被占用，该分组画面可能加载失败。")
     print("=" * 60)
     print(f"  本机浏览器打开:  http://127.0.0.1:{args.port}")
-    print(f"  局域网其它设备:  http://{local_ip()}:{args.port}")
+    if args.host in ("0.0.0.0", "::"):
+        print(f"  局域网其它设备:  http://{local_ip()}:{args.port}")
     print("=" * 60)
     for s in streams:
         print(f"连接视频流: {s['url']}")

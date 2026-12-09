@@ -18,3 +18,4 @@
 !web/
 !web/*.html
 !web/*.js
+!pcu.py

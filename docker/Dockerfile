@@ -11,7 +11,7 @@ RUN python3 -m pip install --break-system-packages --no-cache-dir \
 WORKDIR /app
 COPY deepstream_worker.py deepstream_adapter.py deepstream_weak.py realtime_web.py \
      region_calibration.py traffic_api.py traffic_count.py traffic_push.py record_traffic.py \
-     stage_timing.py video_recorder.py /app/
+     stage_timing.py video_recorder.py pcu.py /app/
 COPY web/ /app/web/
 COPY docker/yolo_parser.cpp docker/primary.txt /app/deploy/deepstream/
 RUN g++ -std=c++17 -O2 -fPIC -shared /app/deploy/deepstream/yolo_parser.cpp \

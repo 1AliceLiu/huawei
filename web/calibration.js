@@ -12,6 +12,8 @@ const instructions = {
   direction: '通行方向：先点来车一侧，再点驶离一侧，画出行驶方向箭头。',
 };
 let geometry = {roi: [], line: [], direction: [], closed: false};
+// Saved multi-line geometry is read-only reference; the local editor still edits one line.
+let guides = {lines: [], directions: []};
 let mode = 'roi';
 let background = null;
 let warm = null;
@@ -71,9 +73,31 @@ function drawPath(points, color, close, label) {
   });
 }
 
+function drawGuides() {
+  if (!guides.lines.length) return;
+  const scale = canvas.width / Math.max(canvas.getBoundingClientRect().width, 1);
+  ctx.save();
+  ctx.setLineDash([9 * scale, 7 * scale]);
+  ctx.lineWidth = 2.5 * scale;
+  ctx.strokeStyle = '#f59e0b';
+  ctx.fillStyle = '#fbbf24';
+  ctx.font = `bold ${13 * scale}px system-ui`;
+  guides.lines.forEach((line, index) => {
+    if (!Array.isArray(line) || line.length !== 2) return;
+    const [a, b] = line.map(([x, y]) => [x * canvas.width, y * canvas.height]);
+    ctx.beginPath();
+    ctx.moveTo(a[0], a[1]);
+    ctx.lineTo(b[0], b[1]);
+    ctx.stroke();
+    ctx.fillText(`旧 L${index + 1}`, a[0] + 7 * scale, a[1] - 7 * scale);
+  });
+  ctx.restore();
+}
+
 function draw() {
   ctx.clearRect(0, 0, canvas.width, canvas.height);
   if (background) ctx.drawImage(background, 0, 0, canvas.width, canvas.height);
+  drawGuides();
   drawPath(geometry.roi, '#6ee7b7', geometry.closed, 'ROI');
   drawPath(geometry.line, '#fbbf24', false, 'L');
   drawPath(geometry.direction, '#67e8f9', false, 'D');
@@ -219,12 +243,35 @@ saveButton.addEventListener('click', async () => {
   update();
   try {
     const {roi, line, direction} = geometry;
+    // A stray click after closing the ROI leaves a half-drawn line. Treat that as
+    // "ROI only" instead of letting an incomplete line block the save.
+    const incompleteLine = Boolean(line.length || direction.length)
+      && (line.length !== 2 || direction.length !== 2);
+    const body = {roi, frame_size: [canvas.width, canvas.height]};
+    if (!incompleteLine && line.length) {
+      body.line = line;
+      body.direction = direction;
+    } else if (guides.lines.length) {
+      // Only the ROI was redrawn: keep the saved multi-line geometry untouched.
+      body.lines = guides.lines;
+      body.directions = guides.directions;
+    } else {
+      body.line = [];
+      body.direction = [];
+    }
     const response = await fetch(endpoint, {method: 'POST', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({roi, line, direction, frame_size: [canvas.width, canvas.height]})});
+      body: JSON.stringify(body)});
     const result = await response.json();
     if (!response.ok) throw new Error(result.error || '保存失败');
     baseline = JSON.stringify(geometry);
-    message('标定已保存。返回监控预览即可查看叠加图形。');
+    guides = {lines: body.lines || [], directions: body.directions || []};
+    if (incompleteLine) {
+      message(guides.lines.length
+        ? '已仅保存 ROI；未画完的计数线已忽略，原有计数线保留。'
+        : '已仅保存 ROI；未画完的计数线已忽略。');
+    } else {
+      message('标定已保存。返回监控预览即可查看叠加图形。');
+    }
   } catch (error) {
     message(error.message, true);
   } finally {
@@ -256,7 +303,11 @@ async function load() {
     if (data.calibration) {
       const saved = data.calibration;
       mismatch = Math.abs(saved.frame_size[0] / saved.frame_size[1] / (canvas.width / canvas.height) - 1) > 0.002;
-      if (!mismatch) geometry = {roi: saved.roi, line: saved.line, direction: saved.direction, closed: saved.roi.length >= 3};
+      if (!mismatch) {
+        geometry = {roi: saved.roi, line: saved.line || [], direction: saved.direction || [],
+          closed: saved.roi.length >= 3};
+        guides = {lines: saved.lines || [], directions: saved.directions || []};
+      }
     }
     baseline = JSON.stringify(geometry);
     loaded = true;

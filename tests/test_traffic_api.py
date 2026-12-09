@@ -12,6 +12,7 @@ import numpy as np
 import torch
 from ultralytics.engine.results import Results
 
+from pcu import PcuCalculator
 from region_calibration import CalibrationStore
 from realtime_web import MJPEGHandler, serve
 from traffic_api import EventStore, TrafficCamera
@@ -90,9 +91,16 @@ class TrafficAPITests(unittest.TestCase):
             self.calibrations.save(camera_id, CALIBRATION)
         self.a = TrafficCamera("a", "cam-a", self.calibrations, self.store)
         self.b = TrafficCamera("b", "cam-b", self.calibrations, self.store)
+        self.pcu = PcuCalculator(
+            camera_sets={"cam-a": "urban", "cam-b": "signal"},
+            coefficients={"urban": {"Car": 1.0, "Truck": 1.5},
+                          "signal": {"Car": 1.0, "Truck": 2.0}},
+            log=lambda *_: None,
+        )
 
     def get_api(self, route, **query):
         with patch.object(MJPEGHandler, "event_store", self.store), \
+                patch.object(MJPEGHandler, "pcu_calculator", self.pcu), \
                 patch.object(MJPEGHandler, "traffic_cameras", [self.a, self.b]):
             server = serve("127.0.0.1", 0)
             try:
@@ -132,8 +140,121 @@ class TrafficAPITests(unittest.TestCase):
         self.assertEqual(body["revision"], 4)
         self.assertEqual([c["total"] for c in body["cameras"]], [2, 1])
         self.assertEqual([[x["count"] for x in c["counts"]] for c in body["cameras"]], [[1, 1], [0, 1]])
+        self.assertEqual([c["pcu"] for c in body["cameras"]], [3, 2])
         self.assertEqual(previous, self.store.counts([("a", "cam-a"), ("b", "cam-b")]))
-        self.assertEqual(self.get_api("counts")[1], previous)
+        cumulative = self.get_api("counts")[1]
+        self.assertEqual([c["pcu"] for c in cumulative["cameras"]], [0, 0])
+        for camera in cumulative["cameras"]:
+            camera.pop("pcu")
+        self.assertEqual(cumulative, previous)
+
+    def test_counts_api_adds_pcu_without_changing_store_payload(self):
+        self.range_fixture()
+        status, body = self.get_api("counts")
+        self.assertEqual(status, 200)
+        self.assertEqual([c["pcu"] for c in body["cameras"]], [5, 2])
+        self.assertNotIn("pcu", self.store.counts([("a", "cam-a"), ("b", "cam-b")])["cameras"][0])
+
+    def test_counts_api_adds_latest_15m_metrics_without_intervals(self):
+        for camera, timestamp, label in [
+            ("a", "2026-12-01T01:00:00.000+00:00", 0),
+            ("a", "2026-12-01T01:15:00.000+00:00", 1),
+            ("a", "2026-12-01T01:29:59.999+00:00", 1),
+        ]:
+            self.store.append(camera, [dict(stored_event(label, NAMES[label]), crossed_at=timestamp)])
+        self.pcu = PcuCalculator(
+            camera_sets={"cam-a": "urban", "cam-b": "signal"},
+            coefficients={"urban": {"Car": 1.0, "Truck": 1.5},
+                          "signal": {"Car": 1.0, "Truck": 2.0}},
+            capacities={"cam-a": 10, "cam-b": 20},
+            log=lambda *_: None,
+        )
+        window = dict(start="2026-12-01T09:00:00+08:00", end="2026-12-01T09:30:00+08:00")
+        status, body = self.get_api("counts", **window)
+        self.assertEqual(status, 200)
+        a = body["cameras"][0]
+        self.assertEqual((a["veh/h"], a["pcu/h"], a["v/c"]), (8, 12, 1.2))
+        self.assertNotIn("intervals", a)
+        self.assertTrue(all("capacity_pcu" not in c for c in body["cameras"]))
+        stored = self.store.counts([("a", "cam-a"), ("b", "cam-b")])["cameras"][0]
+        self.assertNotIn("v/c", stored)
+
+    def test_counts_api_supports_15m_intervals_with_hourly_rates(self):
+        for camera, timestamp, label in [
+            ("a", "2026-12-01T01:00:00.000+00:00", 0),
+            ("a", "2026-12-01T01:14:59.999+00:00", 0),
+            ("a", "2026-12-01T01:15:00.000+00:00", 1),
+            ("a", "2026-12-01T01:29:59.999+00:00", 1),
+            ("b", "2026-12-01T01:05:00.000+00:00", 1),
+        ]:
+            self.store.append(camera, [dict(stored_event(label, NAMES[label]), crossed_at=timestamp)])
+        self.pcu = PcuCalculator(
+            camera_sets={"cam-a": "urban", "cam-b": "signal"},
+            coefficients={"urban": {"Car": 1.0, "Truck": 1.5},
+                          "signal": {"Car": 1.0, "Truck": 2.0}},
+            capacities={"cam-a": 10, "cam-b": 20},
+            log=lambda *_: None,
+        )
+        window = dict(start="2026-12-01T09:00:00+08:00", end="2026-12-01T09:30:00+08:00")
+        status, body = self.get_api("counts", intervals="15min", **window)
+        self.assertEqual(status, 200)
+        a, b = body["cameras"]
+        self.assertEqual(len(a["intervals"]), 2)
+        first, second = a["intervals"]
+        self.assertEqual((first["total"], first["pcu"], first["veh/h"], first["pcu/h"], first["v/c"]),
+                         (2, 2, 8, 8, 0.8))
+        self.assertNotIn("counts", first)
+        self.assertEqual((second["total"], second["pcu"], second["veh/h"], second["pcu/h"], second["v/c"]),
+                         (2, 3, 8, 12, 1.2))
+        self.assertEqual((a["veh/h"], a["pcu/h"], a["v/c"]), (8, 12, 1.2))
+        self.assertEqual(b["intervals"][1]["total"], 0)
+        self.assertEqual(b["intervals"][1]["pcu/h"], 0)
+        partial = self.get_api("counts", interval="15m",
+                               start="2026-12-01T09:07:00+08:00",
+                               end="2026-12-01T09:30:00+08:00")[1]
+        first = partial["cameras"][0]["intervals"][0]
+        self.assertEqual(first["duration_s"], 480)
+        self.assertTrue(first["partial"])
+        self.assertEqual((first["total"], first["veh/h"]), (1, 8))
+        status, body = self.get_api("counts", intervals="30min", **window)
+        self.assertEqual(status, 200)
+        self.assertEqual(body["cameras"][0]["intervals"][0]["duration_s"], 1800)
+        self.assertEqual((body["cameras"][0]["veh/h"], body["cameras"][0]["pcu/h"],
+                          body["cameras"][0]["v/c"]), (8, 10, 1.0))
+        status, body = self.get_api("counts", intervals="5min", **window)
+        self.assertEqual(status, 200)
+        self.assertEqual(len(body["cameras"][0]["intervals"]), 6)
+        self.assertEqual(body["cameras"][0]["intervals"][-1]["duration_s"], 300)
+        self.assertEqual((body["cameras"][0]["veh/h"], body["cameras"][0]["pcu/h"],
+                          body["cameras"][0]["v/c"]), (12, 24, 2.4))
+        self.assertEqual(self.get_api("counts", intervals="0m", **window)[0], 400)
+        self.assertEqual(self.get_api("counts", intervals="1.5h", **window)[0], 400)
+        status, body = self.get_api("counts", intervals="15min")
+        self.assertEqual(status, 200)
+        self.assertEqual(len(body["cameras"][0]["intervals"]), 1)
+        self.assertIn("veh/h", body["cameras"][0])
+
+    def test_day_query_returns_96_15m_intervals(self):
+        self.pcu = PcuCalculator(
+            camera_sets={"cam-a": "urban", "cam-b": "signal"},
+            coefficients={"urban": {"Car": 1.0, "Truck": 1.5},
+                          "signal": {"Car": 1.0, "Truck": 2.0}},
+            capacities={"cam-a": 10, "cam-b": 20},
+            log=lambda *_: None,
+        )
+        window = dict(start="2026-12-01T00:00:00+08:00", end="2026-12-02T00:00:00+08:00")
+        status, body = self.get_api("counts", intervals="15min", **window)
+        self.assertEqual(status, 200)
+        for camera in body["cameras"]:
+            self.assertEqual(len(camera["intervals"]), 96)
+            self.assertEqual(camera["intervals"][0]["start"], "2026-11-30T16:00:00.000+00:00")
+            self.assertEqual(camera["intervals"][-1]["end"], "2026-12-01T16:00:00.000+00:00")
+            self.assertTrue(all(item["total"] == 0 for item in camera["intervals"]))
+            self.assertTrue(all(item["veh/h"] == 0 and item["pcu/h"] == 0 for item in camera["intervals"]))
+        status, body = self.get_api("counts", intervals="1h", **window)
+        self.assertEqual(status, 200)
+        self.assertEqual(len(body["cameras"][0]["intervals"]), 24)
+        self.assertEqual(body["cameras"][0]["intervals"][0]["duration_s"], 3600)
 
     def test_range_events_paginate_by_id_with_half_open_boundaries_and_timezones(self):
         window = self.range_fixture()
@@ -168,6 +289,7 @@ class TrafficAPITests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(body["revision"], 0)
         self.assertEqual([c["total"] for c in body["cameras"]], [0, 0])
+        self.assertEqual([c["pcu"] for c in body["cameras"]], [0, 0])
         status, body = self.get_api("events", after=100, **empty)
         self.assertEqual(status, 200)
         self.assertEqual((body["events"], body["next_after"], body["has_more"]), ([], 100, False))

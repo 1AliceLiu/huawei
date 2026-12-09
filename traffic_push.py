@@ -8,6 +8,8 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
+from pcu import latest_interval_bounds
+
 
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
@@ -15,7 +17,7 @@ class NoRedirect(HTTPRedirectHandler):
 
 
 class CountsPublisher(threading.Thread):
-    def __init__(self, store, cameras, url, stop, token=""):
+    def __init__(self, store, cameras, url, stop, token="", pcu_calculator=None, latest_bounds=None):
         super().__init__(name="counts-publisher", daemon=True)
         parsed = urlsplit(url)
         if (parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username
@@ -25,11 +27,34 @@ class CountsPublisher(threading.Thread):
         if "\r" in token or "\n" in token:
             raise ValueError("Invalid counts webhook token")
         self.store, self.cameras, self.url, self.stop, self.token = store, cameras, url, stop, token
+        self.pcu_calculator = pcu_calculator
+        self.latest_bounds = latest_bounds or latest_interval_bounds
         self.destination = hashlib.sha256(url.encode()).hexdigest()
         self.client = build_opener(ProxyHandler({}), NoRedirect())
 
+    def _add_latest_metrics(self, snapshot):
+        calculator = self.pcu_calculator
+        if calculator is None:
+            return
+        bounds = self.latest_bounds()
+        series = self.store.interval_counts(self.cameras, bounds, 900)
+        intervals = {item["camera_id"]: item["intervals"][0]
+                     for item in series if item["intervals"]}
+        for camera in snapshot.get("cameras", []):
+            if not calculator.capacity(camera.get("camera_name")):
+                continue
+            interval = intervals.get(camera.get("camera_id"))
+            if interval is None:
+                continue
+            metrics = calculator.interval_metrics(camera.get("camera_name"),
+                                                  interval["counts"], interval["duration_s"])
+            camera["veh/h"] = metrics["veh/h"]
+            camera["pcu/h"] = metrics["pcu/h"]
+            camera["v/c"] = metrics["v/c"]
+
     def publish_once(self):
         snapshot = self.store.counts(self.cameras)
+        self._add_latest_metrics(snapshot)
         body = json.dumps(snapshot, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
         digest = hashlib.sha256(body).hexdigest()
         if self.store.counts_push_digest(self.destination) == digest:

@@ -40,6 +40,15 @@ def validate_snapshot(value):
         raise ValueError("Invalid revision")
 
 
+def core_snapshot(value):
+    """Snapshot without the 15-minute metrics that can change at the same revision."""
+    copy = json.loads(json.dumps(value))
+    for camera in copy.get("cameras", []):
+        for key in ("veh/h", "pcu/h", "v/c"):
+            camera.pop(key, None)
+    return copy
+
+
 def create_receiver(folder, port=18106, host="127.0.0.1"):
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
@@ -69,8 +78,9 @@ def create_receiver(folder, port=18106, host="127.0.0.1"):
                 snapshot = json.loads(body)
                 validate_snapshot(snapshot)
                 duplicate = snapshot == latest
+                same_core = latest is not None and core_snapshot(snapshot) == core_snapshot(latest)
                 stale = latest is not None and snapshot["revision"] < latest["revision"]
-                if latest is not None and snapshot["revision"] == latest["revision"] and not duplicate:
+                if latest is not None and snapshot["revision"] == latest["revision"] and not same_core:
                     self.send_error(409)
                     return
                 if not duplicate and not stale:
@@ -81,7 +91,7 @@ def create_receiver(folder, port=18106, host="127.0.0.1"):
                         os.fsync(file.fileno())
                     os.replace(temporary, latest_path)
                     latest = snapshot
-                status = 200 if duplicate or stale else 201
+                status = 200 if duplicate or stale or same_core else 201
                 receipt = {"received_at": datetime.now(timezone.utc).isoformat(), "http_status": status,
                            "idempotency_key": key, "duplicate": duplicate, "stale": stale, "snapshot": snapshot}
                 with (folder / "received.jsonl").open("a", encoding="utf-8") as file:
