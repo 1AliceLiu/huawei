@@ -67,8 +67,8 @@ Funnel 的 `10000` 和 `8443` 映射在配置时，端口已经被 ZLMediaKit �
 
 | 变更 | 内容 | 记录 |
 | --- | --- | --- |
-| CHG-20261208-001 | ZLM RTP 代理 `10000 → 10002`，重启 `zlmediakit` | `logs/mediaserver-rtp-port-20261208/` |
-| CHG-20261208-002 | ZLM HTTPS `8443 → 8444`，重启 `zlmediakit` | `logs/mediaserver-https-port-20261208/` |
+| CHG-20261208-001 | ZLM RTP 代理 `10000 → 10002`，重启 `zlmediakit` | `logs/2026-12-08/mediaserver-rtp-port-20261208/` |
+| CHG-20261208-002 | ZLM HTTPS `8443 → 8444`，重启 `zlmediakit` | `logs/2026-12-08/mediaserver-https-port-20261208/` |
 
 修复后：
 

@@ -1,0 +1,7 @@
+**
+!docker/
+!docker/Dockerfile.ingest
+!docker/Dockerfile.ingest.dockerignore
+!ingest_push.py
+!dahua_radar.py
+!dahua_archive.py

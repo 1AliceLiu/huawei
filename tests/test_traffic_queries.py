@@ -1,0 +1,342 @@
+import http.client
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+from urllib.parse import quote, urlencode
+
+from dahua_radar import HOLO_OBJECT_FIELDS, LANE_FLOW_FIELDS, RADAR_EVENT_FIELDS
+from realtime_web import MJPEGHandler, serve
+
+
+class TrafficQueryTests(unittest.TestCase):
+    def setUp(self):
+        self.folder = tempfile.TemporaryDirectory()
+        self.addCleanup(self.folder.cleanup)
+        self.dahua = Path(self.folder.name) / "dahua-radar"
+        self.dahua.mkdir(parents=True)
+        patcher = patch.object(MJPEGHandler, "dahua_folder", self.dahua)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.server = serve("127.0.0.1", 0)
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+
+    def write_hour(self, hour, items):
+        path = self.dahua / hour[:10] / f"raw-events-{hour}.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            "\n".join(json.dumps(item, ensure_ascii=False) for item in items) + "\n",
+            encoding="utf-8")
+
+    def write_holo_hour(self, hour, items):
+        path = self.dahua / hour[:10] / f"holo-events-{hour}.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            "\n".join(json.dumps(item, ensure_ascii=False) for item in items) + "\n",
+            encoding="utf-8")
+
+    def request(self, path):
+        connection = http.client.HTTPConnection(*self.server.server_address, timeout=5)
+        try:
+            connection.request("GET", path)
+            response = connection.getresponse()
+            return response.status, json.loads(response.read())
+        finally:
+            connection.close()
+
+    def test_lane_flow_query_uses_hour_file_and_only_nine_fields(self):
+        def lane(number):
+            item = {name: default for name, default in LANE_FLOW_FIELDS}
+            item["lane"] = number
+            item.update({"vehicles": number, "averageSpeed": 40.0 + number,
+                         "averageLength": 20.0, "timeOccupyRatio": 4.0,
+                         "spaceOccupyRatio": 0.0, "spaceHeadway": 119.8389,
+                         "timeHeadway": 9.743, "density": 0.0, "jamStateName": "通畅"})
+            return item
+
+        record = {
+            "source": "DHNSS", "deviceId": "2653", "channel": 0,
+            "alarmType": 281, "alarmTypeHex": "0x119",
+            "eventName": "交通流量统计", "eventTypeString": "trafficFlowState",
+            "event": {"eventTime": "2026/12/16 15:56:55",
+                      "flowStates": [lane(1), lane(2), lane(3), lane(4)]},
+            "receivedAt": "2026-12-16 15:56:56.000",
+            "sha256": "query-sha",
+        }
+        self.write_hour("2026-12-16-15", [record])
+
+        status, body = self.request("/api/traffic/lane-flow?hour=2026-12-16-15&lane=2")
+        self.assertEqual(status, 200)
+        self.assertEqual(body["hour"], "2026-12-16-15")
+        self.assertEqual(body["lane"], 2)
+        self.assertEqual(body["count"], 1)
+        flow = body["events"][0]["trafficFlow"]
+        self.assertEqual(list(flow), ["eventTime", "lane2"])
+        expected_keys = ["vehicles", "averageSpeed", "averageLength", "timeOccupyRatio",
+                         "spaceOccupyRatio", "spaceHeadway", "timeHeadway", "density", "jamStateName"]
+        self.assertEqual(list(flow["lane2"][0]), expected_keys)
+        self.assertEqual(flow["lane2"][0]["vehicles"], 2)
+        self.assertNotIn("backOfQueue", flow["lane2"][0])
+        self.assertNotIn("leftVehicles", flow["lane2"][0])
+
+        status, body = self.request("/api/traffic/lane-flow?hour=2026-12-16-15")
+        self.assertEqual(status, 200)
+        self.assertEqual(list(body["events"][0]["trafficFlow"]),
+                         ["eventTime", "lane1", "lane2", "lane3", "lane4"])
+
+        status, body = self.request(
+            "/api/traffic/lane-flow?event_time=" + quote("2026/12/16 15:56:55") + "&lane=1")
+        self.assertEqual((status, body["hour"], body["count"]), (200, "2026-12-16-15", 1))
+        status, body = self.request(
+            "/api/traffic/lane-flow?event_time=" + quote("2026-12-16 15:56:56"))
+        self.assertEqual((status, body["count"]), (200, 0))
+
+        for query in ("hour=bad", "hour=2026-12-16-15&lane=5",
+                      "hour=2026-12-16-15&foo=1", "hour=2026-12-16-15&event_time=bad"):
+            status, _ = self.request("/api/traffic/lane-flow?" + query)
+            self.assertEqual(status, 400, query)
+        status, body = self.request("/api/traffic/lane-flow?hour=2026-12-16-16")
+        self.assertEqual((status, body["count"]), (200, 0))
+
+    def test_lane_flow_range_uses_half_open_interval_and_timezone(self):
+        def record(event_time, vehicles):
+            return {
+                "source": "DHNSS", "deviceId": "2653", "channel": 0,
+                "eventName": "交通流量统计", "eventTypeString": "trafficFlowState",
+                "event": {"eventName": "交通流量统计", "eventTime": event_time,
+                          "flowStates": [{"lane": 1, "vehicles": vehicles}]},
+            }
+        rows = {
+            "2026-12-16-14": [record("2026/12/16 14:59:59", 1)],
+            "2026-12-16-15": [record("2026/12/16 15:30:00", 3),
+                              record("2026/12/16 15:00:00", 2)],
+            "2026-12-16-16": [record("2026/12/16 16:00:00", 4)],
+        }
+        for hour, items in rows.items():
+            self.write_hour(hour, items)
+        query = urlencode({"start": "2026-12-16T15:00:00+08:00",
+                           "end": "2026-12-16T16:00:00+08:00", "lane": 1})
+        status, body = self.request("/api/traffic/lane-flow?" + query)
+        self.assertEqual(status, 200)
+        self.assertEqual(list(body), ["start", "end", "lane", "count", "events"])
+        self.assertEqual(body["count"], 2)
+        self.assertEqual([e["trafficFlow"]["lane1"][0]["vehicles"] for e in body["events"]], [2, 3])
+        self.assertEqual(body["events"][0]["eventTime"], "2026/12/16 15:00:00")
+
+        utc = urlencode({"start": "2026-12-16T07:00:00Z", "end": "2026-12-16T08:00:00Z"})
+        status, body = self.request("/api/traffic/lane-flow?" + utc)
+        self.assertEqual((status, body["count"]), (200, 2))
+        self.assertEqual(list(body["events"][0]["trafficFlow"]),
+                         ["eventTime", "lane1", "lane2", "lane3", "lane4"])
+
+        boundary = urlencode({"start": "2026-12-16T15:00:00+08:00",
+                              "end": "2026-12-16T15:30:00+08:00"})
+        status, body = self.request("/api/traffic/lane-flow?" + boundary)
+        self.assertEqual((status, body["count"]), (200, 1))
+
+        for params in ({"start": "2026-12-16T15:00:00+08:00"},
+                       {"start": "2026-12-16T16:00:00+08:00", "end": "2026-12-16T15:00:00+08:00"},
+                       {"start": "2026-12-16T15:00:00", "end": "2026-12-16T16:00:00+08:00"},
+                       {"hour": "2026-12-16-15", "start": "2026-12-16T15:00:00+08:00",
+                        "end": "2026-12-16T16:00:00+08:00"},
+                       {"start": "2026-12-16T15:00:00+08:00", "end": "2026-12-16T16:00:00+08:00",
+                        "event_time": "2026/12/16 15:00:00"}):
+            status, _ = self.request("/api/traffic/lane-flow?" + urlencode(params))
+            self.assertEqual(status, 400, params)
+
+    def test_holo_objects_query_only_returns_fixed_object_fields_and_time_ranges(self):
+        def holo(event_time, objects, **extra):
+            record = {
+                "type": "holo", "source": "DHNSS", "deviceId": "2653", "channel": 0,
+                "timestamp": 1797468887498, "receivedAt": "2026-12-17 08:54:47.498",
+                "name": "VehicleInOut", "eventId": 0, "pts": 43033796740.0,
+                "eventTime": event_time, "sequence": 4217769, "frameSequence": 4217769,
+                "objectNum": len(objects), "statNum": 1, "radarInstallAngle": 0,
+                "objects": objects, "stats": [{"lane": 0, "vehicleCount": 1}],
+            }
+            record.update(extra)
+            return record
+
+        full_object = {
+            "objectId": 0, "speed": 32, "objectType": "Vehicle", "subObject": 23,
+            "lane": 2, "roadwayNumber": 3, "sensorType": 3, "fusionId": 0,
+            "radarId": 114, "drivingDirections": ["", "", ""], "plateNumber": "",
+            "plateColor": "", "carColor": "", "longitude": 114.12633803654832,
+            "latitude": 22.500053641577416, "carType": 1, "virtualCoilDirection": 0,
+            "distanceToStop": 0, "carX": 2.799999952316284, "carY": 340.8999938964844,
+            "carAngle": 0, "objectInVideoLane": 0, "direction": 0, "speedX": 0,
+            "speedY": -9.1, "headingAngle": 0,
+            "bbox": {"left": 0, "top": 0, "right": 0, "bottom": 0},
+            "extraField": "must-not-return",
+        }
+        rows = {
+            "2026-12-17-08": [
+                holo("2026-12-17 08:54:47.288", [full_object, {"objectId": 99, "bbox": {"left": 5}}]),
+                holo("2026-12-17 08:54:48.100", [{"objectId": 7}]),
+            ],
+            "2026-12-17-09": [holo("2026-12-17 09:00:01.100", [{"objectId": 1}], deviceId="2654")],
+        }
+        for hour, items in rows.items():
+            self.write_holo_hour(hour, items)
+
+        status, body = self.request("/api/traffic/holo-objects?hour=2026-12-17-08")
+        self.assertEqual(status, 200)
+        self.assertEqual(list(body), ["hour", "event_time", "count", "events"])
+        self.assertEqual((body["hour"], body["event_time"], body["count"]),
+                         ("2026-12-17-08", None, 2))
+        frame = body["events"][0]
+        self.assertEqual(list(frame), ["eventTime", "deviceId", "channel", "objects"])
+        self.assertEqual((frame["eventTime"], frame["deviceId"], frame["channel"]),
+                         ("2026-12-17 08:54:47.288", "2653", 0))
+        self.assertNotIn("stats", frame)
+        expected_keys = [name for name, _ in HOLO_OBJECT_FIELDS]
+        self.assertEqual(len(expected_keys), 27)
+        first, partial = frame["objects"]
+        self.assertEqual(list(first), expected_keys)
+        self.assertEqual(len(first), 27)
+        self.assertEqual(first["objectId"], 0)
+        self.assertEqual(first["speed"], 32)
+        self.assertEqual(first["drivingDirections"], ["", "", ""])
+        self.assertEqual(first["bbox"], {"left": 0, "top": 0, "right": 0, "bottom": 0})
+        self.assertNotIn("extraField", first)
+        self.assertEqual(list(partial), expected_keys)
+        self.assertEqual(partial["objectType"], "")
+        self.assertEqual(partial["drivingDirections"], ["", "", ""])
+        self.assertEqual(partial["longitude"], 0.0)
+        self.assertEqual(partial["bbox"], {"left": 5, "top": 0, "right": 0, "bottom": 0})
+
+        status, body = self.request(
+            "/api/traffic/holo-objects?event_time=" + quote("2026/12/17 08:54:47"))
+        self.assertEqual((status, body["hour"], body["count"]), (200, "2026-12-17-08", 1))
+        self.assertEqual(body["events"][0]["eventTime"], "2026-12-17 08:54:47.288")
+
+        query = urlencode({"start": "2026-12-17T08:54:47+08:00",
+                           "end": "2026-12-17T09:00:02+08:00"})
+        status, body = self.request("/api/traffic/holo-objects?" + query)
+        self.assertEqual(status, 200)
+        self.assertEqual(list(body), ["start", "end", "count", "events"])
+        self.assertEqual(body["count"], 3)
+        self.assertEqual([e["eventTime"] for e in body["events"]],
+                         ["2026-12-17 08:54:47.288", "2026-12-17 08:54:48.100",
+                          "2026-12-17 09:00:01.100"])
+        self.assertEqual(body["events"][-1]["deviceId"], "2654")
+        query = urlencode({"start": "2026-12-17T00:54:47Z", "end": "2026-12-17T00:54:48Z"})
+        status, body = self.request("/api/traffic/holo-objects?" + query)
+        self.assertEqual((status, body["count"]), (200, 1))
+
+        status, body = self.request("/api/traffic/holo-objects?hour=2026-12-17-10")
+        self.assertEqual((status, body["count"], body["events"]), (200, 0, []))
+        for params in ({"hour": "bad"}, {"hour": "2026-12-17-08", "unknown": "1"},
+                       {"hour": "2026-12-17-08", "event_time": "bad"},
+                       {"start": "2026-12-17T08:54:47+08:00"},
+                       {"hour": "2026-12-17-08", "start": "2026-12-17T08:54:47+08:00",
+                        "end": "2026-12-17T09:00:02+08:00"}):
+            status, _ = self.request("/api/traffic/holo-objects?" + urlencode(params))
+            self.assertEqual(status, 400, params)
+        for query in ("", "hour=bad&hour=2026-12-17-08", "hour="):
+            status, _ = self.request("/api/traffic/holo-objects?" + query)
+            self.assertEqual(status, 400, query)
+
+    def test_radar_events_query_three_types_with_exact_fields(self):
+        common = {
+            "eventType": 0, "eventName": "", "plateNumber": "", "plateType": "",
+            "plateColor": "", "vehicleColor": "", "vehicleType": "", "vehicleSize": "",
+            "vehicleLogo": "", "boundingLeft": 0, "boundingTop": 0, "boundingRight": 0,
+            "boundingBottom": 0, "centerX": 0, "centerY": 0, "bboxSource": "original",
+            "speed": 0, "drivingDirection": "Approach", "gpsLongitude": 0.0,
+            "gpsLatitude": 0.0, "gpsAltitude": 0.0, "gpsSpeed": 0.0, "gpsBearing": 0.0,
+            "lane": 1, "illegalPlace": "", "eventTime": "", "receiveTime": "",
+        }
+        rows = {
+            "2026-12-16-12": [{
+                "source": "DHNSS", "deviceId": "2653", "channel": 0,
+                "alarmTypeHex": "0x106", "eventName": "超速",
+                "eventTypeString": "trafficOverspeed",
+                "event": {**common, "eventType": 262, "eventName": "超速",
+                          "plateType": "Hongkong", "plateColor": "Yellow",
+                          "vehicleColor": "Black", "vehicleType": "MPV",
+                          "vehicleSize": "小型车", "vehicleLogo": "Plate",
+                          "speed": 92, "eventTime": "2026/12/16 12:03:49",
+                          "receiveTime": "2026-12-16 12:05:52.642"},
+            }],
+            "2026-12-16-16": [
+                {"source": "DHNSS", "deviceId": "2653", "channel": 0,
+                 "alarmTypeHex": "0x40c", "eventName": "车辆缓行",
+                 "eventTypeString": "trafficSmallDisplacement",
+                 "event": {**common, "eventType": 1036, "eventName": "车辆缓行",
+                           "vehicleColor": "Red", "vehicleType": "MicroTruck",
+                           "vehicleSize": "其他", "speed": 27,
+                           "eventTime": "2026/12/16 16:02:32",
+                           "receiveTime": "2026-12-16 16:02:33.286"}},
+                {"source": "DHNSS", "deviceId": "2653", "channel": 0,
+                 "alarmTypeHex": "0x16", "eventName": "交通事故",
+                 "eventTypeString": "trafficAccident",
+                 "event": {**common, "eventType": 22, "eventName": "交通事故",
+                           "bboxSource": "", "drivingDirection": "",
+                           "illegalPlace": "BL08CC1RAJ00187",
+                           "eventTime": "2026/12/16 16:10:10",
+                           "receiveTime": "2026-12-16 16:10:11.698"}},
+            ],
+        }
+        for hour, items in rows.items():
+            self.write_hour(hour, items)
+
+        status, body = self.request("/api/traffic/radar-events?hour=2026-12-16-16")
+        self.assertEqual((status, body["count"]), (200, 2))
+        self.assertEqual([e["eventTypeString"] for e in body["events"]],
+                         ["trafficSmallDisplacement", "trafficAccident"])
+        self.assertEqual(list(body["events"][0]), ["eventName", "eventTypeString", "event", "imageUrl"])
+        self.assertEqual(body["events"][0]["imageUrl"], "")
+        expected_event_keys = [name for name, _ in RADAR_EVENT_FIELDS]
+        self.assertEqual(list(body["events"][0]["event"]), expected_event_keys)
+        self.assertEqual(body["events"][0]["event"]["receiveTime"], "2026-12-16 16:02:33.286")
+
+        status, body = self.request(
+            "/api/traffic/radar-events?hour=2026-12-16-12&event_type=overspeed")
+        self.assertEqual((status, body["count"]), (200, 1))
+        self.assertEqual(body["event_type"], "trafficOverspeed")
+        self.assertEqual(body["events"][0]["event"]["speed"], 92)
+        status, body = self.request(
+            "/api/traffic/radar-events?hour=2026-12-16-16&event_type=" + quote("车辆缓行"))
+        self.assertEqual((status, body["count"]), (200, 1))
+        self.assertEqual(body["events"][0]["event"]["speed"], 27)
+        status, body = self.request(
+            "/api/traffic/radar-events?event_time=" + quote("2026/12/16 16:10:10") + "&event_type=accident")
+        self.assertEqual((status, body["hour"], body["count"]), (200, "2026-12-16-16", 1))
+        self.assertEqual(body["events"][0]["event"]["illegalPlace"], "BL08CC1RAJ00187")
+
+        for query in ("hour=bad", "hour=2026-12-16-16&event_type=foo",
+                      "hour=2026-12-16-16&event_time=bad",
+                      "hour=2026-12-16-16&unknown=1"):
+            status, _ = self.request("/api/traffic/radar-events?" + query)
+            self.assertEqual(status, 400, query)
+        status, body = self.request("/api/traffic/radar-events?hour=2026-12-16-17")
+        self.assertEqual((status, body["count"]), (200, 0))
+
+        query = urlencode({"start": "2026-12-16T15:00:00+08:00",
+                           "end": "2026-12-16T17:00:00+08:00"})
+        status, body = self.request("/api/traffic/radar-events?" + query)
+        self.assertEqual(status, 200)
+        self.assertEqual(list(body), ["start", "end", "event_type", "count", "events"])
+        self.assertEqual(body["count"], 2)
+        self.assertEqual([e["eventTypeString"] for e in body["events"]],
+                         ["trafficSmallDisplacement", "trafficAccident"])
+        status, body = self.request(
+            "/api/traffic/radar-events?" + query + "&event_type=slow")
+        self.assertEqual((status, body["count"]), (200, 1))
+        utc = urlencode({"start": "2026-12-16T07:00:00Z", "end": "2026-12-16T09:00:00Z",
+                         "event_type": "accident"})
+        status, body = self.request("/api/traffic/radar-events?" + utc)
+        self.assertEqual((status, body["count"]), (200, 1))
+        for params in ({"start": "2026-12-16T15:00:00+08:00"},
+                       {"start": "2026-12-16T17:00:00+08:00", "end": "2026-12-16T15:00:00+08:00"},
+                       {"hour": "2026-12-16-16", "start": "2026-12-16T15:00:00+08:00",
+                        "end": "2026-12-16T17:00:00+08:00"}):
+            status, _ = self.request("/api/traffic/radar-events?" + urlencode(params))
+            self.assertEqual(status, 400, params)
+
+
+if __name__ == "__main__":
+    unittest.main()
