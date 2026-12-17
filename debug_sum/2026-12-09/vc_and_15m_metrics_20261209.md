@@ -3,7 +3,7 @@
 - 日期：2026-12-09
 - 范围：`GET /api/traffic/counts` 的 PCU、容量映射、`v/c`、15 分钟 `veh/h` / `pcu/h` / `v/c`
 - 状态：代码和测试完成；**2026-12-09 15:28 已上线生产**（`huawei-traffic:vc-20261209`）
-- 证据：`debug_sum/skp_pcu_evidence_20261209/evidence.md`；TPDM V2/V4、TIA Appendix Ia 8 已核对
+- 证据：`debug_sum/2026-12-09/skp_pcu_evidence_20261209/evidence.md`；TPDM V2/V4、TIA Appendix Ia 8 已核对
 
 ## 1. 需求与口径
 

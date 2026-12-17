@@ -23,9 +23,9 @@
 
 ## 证据与限制
 
-- [遮挡画面](../logs/245_overlap_analysis_20261201/evidence_car_truck.jpg)
-- [复现结果与版本哈希](../logs/245_overlap_analysis_20261201/analysis.json)：5 个行为场景断言通过，[运行输出](../logs/245_overlap_analysis_20261201/analysis_run.txt)。
-- [原详细分析存档](../logs/245_overlap_analysis_20261201/analysis_before_simplification.md)
+- [遮挡画面](../../logs/2026-12-01/245_overlap_analysis_20261201/evidence_car_truck.jpg)
+- [复现结果与版本哈希](../../logs/2026-12-01/245_overlap_analysis_20261201/analysis.json)：5 个行为场景断言通过，[运行输出](../../logs/2026-12-01/245_overlap_analysis_20261201/analysis_run.txt)。
+- [原详细分析存档](../../logs/2026-12-01/245_overlap_analysis_20261201/analysis_before_simplification.md)
 
 轨迹视频是离线重建，多数交点为外推；尚缺原实时全帧元数据，具体漏计辆数未确认。未验证修改后的效果，也未做生产回归；持续完全遮挡且没有线后真实检测时，不能保证自动补计。
 

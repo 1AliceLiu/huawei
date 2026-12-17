@@ -18,7 +18,7 @@ docker compose up -d --wait
 
 首次正式启动健康检查失败，已实际回退；原失败容器日志未在移除前完整保留，根因尚不能确定。随后GPU3隔离验证正常，补齐SQLite连接显式关闭、侧文件权限检查和失败日志保留后再次接管成功；对照实验未证明SQLite是原失败根因。停机与恢复事件保留在日志中，不宣称零停机或零漏计。
 
-证据与恢复入口：服务器 `logs/repo_deploy_20261203/`，包括 change.md、events.jsonl、independent_review.md、production_verified.json、database_before_retry.json、database_after_cutover.json、legacy_final.json 和原文件备份。切换代码与数据恢复分开处理；恢复旧库前必须核对版本/并发与新事件，不能覆盖后续计数。
+证据与恢复入口：服务器 `logs/2026-12-03/repo_deploy_20261203/`，包括 change.md、events.jsonl、independent_review.md、production_verified.json、database_before_retry.json、database_after_cutover.json、legacy_final.json 和原文件备份。切换代码与数据恢复分开处理；恢复旧库前必须核对版本/并发与新事件，不能覆盖后续计数。
 
 未删除任何 /opt 目录，未导出完整镜像包；不应删除其他服务或NVIDIA所需的 /opt 内容。Docker/NVIDIA环境与首次构建网络仍是前提，Git克隆之外需恢复项目私有状态与模型。未测试清空镜像缓存后的全新环境构建。
 
