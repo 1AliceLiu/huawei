@@ -8,7 +8,7 @@
 
 1. 源流正常：PyAV 直连 `118.140.234.166/dahua1003241` 20s 解码 472 帧 = 23.6fps；`13214` = 26.4fps（声明 23fps）。
 2. 只有 5 路出图：1003241、13162、13163、13214、13292；其余 9 路（256/258/253/254/245/13/251/1003243/1003293）日志持续 `[PyAV 连接失败] Invalid data found`。
-3. 服务端吞吐：`logs/preview.log` 的 `[timing]` 稳定为 infer≈26ms/batch、1.2–1.3 img/batch，约 27–31 img/s。
+3. 服务端吞吐：`logs/2026-12-16/preview.log` 的 `[timing]` 稳定为 infer≈26ms/batch、1.2–1.3 img/batch，约 27–31 img/s。
 4. 显示帧率：并发探针 8s 统计 `--frame`，5 路分别 3.5/4.9/5.8/6.1/6.6 fps；27–31 ÷ 5 ≈ 5.4–6.2，吻合。
 5. 两道硬上限：`--sample-fps` 默认 10（采集）、`_encode_worker` 中 `preview_at >= 1/10`（预览），所以任何负载下显示上限都是 10fps。
 
@@ -29,5 +29,5 @@
 
 ```bash
 .venv/bin/python temp/fps_probe14.py   # 14 路并发测显示帧率（脚本已清理，请按记录重建）
-grep '\[timing\]' logs/preview.log | tail -3
+grep '\[timing\]' logs/2026-12-16/preview.log | tail -3
 ```

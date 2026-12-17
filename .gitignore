@@ -36,5 +36,8 @@ atlas
 camera_regions.json.lock
 temp/
 
+# Received Dahua event passthrough data
+dahua-radar/
+
 # Production build inputs
 !docker/primary.txt

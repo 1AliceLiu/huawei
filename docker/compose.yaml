@@ -20,6 +20,7 @@ services:
       --counting-since, "${COUNTING_SINCE:?Set the existing counting baseline in docker/.env}"]
     environment:
       NVIDIA_DRIVER_CAPABILITIES: compute,utility,video
+      DAHUA_RADAR_DIR: /dahua-radar
     deploy:
       resources:
         reservations:
@@ -51,6 +52,11 @@ services:
         source: ${DATA_DIR:-./data}
         target: /data
         bind: {create_host_path: false}
+      - type: bind
+        source: ${DAHUA_RADAR_DIR:-../dahua-radar}
+        target: /dahua-radar
+        read_only: true
+        bind: {create_host_path: false}
     security_opt: [no-new-privileges:true]
     cap_drop: [ALL]
     healthcheck:
@@ -58,6 +64,36 @@ services:
       interval: 30s
       timeout: 10s
       start_period: 120s
+      retries: 3
+    logging:
+      driver: json-file
+      options: {max-size: 10m, max-file: "3"}
+
+  ingest:
+    image: ${INGEST_IMAGE:-huawei-ingest:20261216-receiver}
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.ingest
+    init: true
+    restart: unless-stopped
+    user: "10001:10001"
+    read_only: true
+    tmpfs: [/tmp]
+    volumes:
+      - type: bind
+        source: ${DATA_DIR:-./data}/ingest
+        target: /data/ingest
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${DAHUA_RADAR_DIR:-../dahua-radar}
+        target: /dahua-radar
+        bind: {create_host_path: false}
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    healthcheck:
+      test: [CMD, python3, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3).read()"]
+      interval: 30s
+      timeout: 5s
       retries: 3
     logging:
       driver: json-file
@@ -71,6 +107,9 @@ services:
     depends_on:
       worker:
         condition: service_healthy
+        restart: true
+      ingest:
+        condition: service_started
         restart: true
     ports:
       - "${GATEWAY_BIND:-127.0.0.1}:${GATEWAY_PORT:-18090}:8443"

@@ -27,6 +27,8 @@ from stage_timing import METRICS
 from traffic_api import EventStore, TrafficCamera
 from pcu import CAMERA_NAMES, PcuCalculator
 
+NO_FRAME_TIMEOUT_S = 180
+
 
 class PreviewHandler(MJPEGHandler):
     """Preview-only HTTP listener restricted to one 7-camera group."""
@@ -398,8 +400,8 @@ def main():
             METRICS.report()
             reported[0] = now
         latest = max((st["last_seen"] or started for st in streams), default=started)
-        if now - latest > 60:
-            errors.append("No decoded frames for 60 seconds")
+        if now - latest > NO_FRAME_TIMEOUT_S:
+            errors.append(f"No decoded frames for {NO_FRAME_TIMEOUT_S} seconds")
             loop.quit()
         return True
 

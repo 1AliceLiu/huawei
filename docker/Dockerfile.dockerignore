@@ -19,3 +19,5 @@
 !web/*.html
 !web/*.js
 !pcu.py
+!dahua_radar.py
+!radar_image.py

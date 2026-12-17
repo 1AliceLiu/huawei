@@ -3,6 +3,7 @@ from contextlib import closing
 from datetime import datetime, timedelta, timezone
 import json
 import math
+import os
 from pathlib import Path
 import re
 import sqlite3
@@ -20,6 +21,8 @@ from region_calibration import calibration_matches_frame
 from pcu import latest_interval_bounds
 from stage_timing import METRICS
 from traffic_count import LineCounter, MultiLineCounter
+import dahua_radar
+import radar_image
 
 
 def has_counting_geometry(calibration):
@@ -428,6 +431,7 @@ class TrafficHandlerMixin:
     traffic_cameras = []
     event_store = None
     pcu_calculator = None
+    dahua_folder = Path(os.environ.get("DAHUA_RADAR_DIR", "/dahua-radar"))
 
     def _add_pcu(self, body):
         """Attach pcu to each camera in a counts response."""
@@ -481,14 +485,137 @@ class TrafficHandlerMixin:
                 interval.pop("counts", None)
             camera["intervals"] = intervals
 
+    def _lane_flow_get(self, url):
+        query = parse_qs(url.query, keep_blank_values=True, max_num_fields=10)
+        if (set(query) - {"hour", "lane", "event_time", "start", "end"}
+                or any(len(values) != 1 or not values[0] for values in query.values())):
+            raise ValueError("查询参数无效")
+        hour = query.get("hour", [None])[0]
+        event_time = query.get("event_time", [None])[0]
+        start = query.get("start", [None])[0]
+        end = query.get("end", [None])[0]
+        range_requested = start is not None or end is not None
+        if range_requested:
+            if start is None or end is None or hour is not None or event_time is not None:
+                raise ValueError("查询参数无效")
+        else:
+            if hour is None and event_time is not None:
+                parsed_time = dahua_radar.parse_timestamp(event_time)
+                if parsed_time is None:
+                    raise ValueError("查询参数无效")
+                hour = parsed_time.strftime("%Y-%m-%d-%H")
+        lane_raw = query.get("lane", [None])[0]
+        lane = None
+        if lane_raw is not None:
+            if not lane_raw.isdigit() or int(lane_raw) not in (1, 2, 3, 4):
+                raise ValueError("查询参数无效")
+            lane = int(lane_raw)
+        events = dahua_radar.query_lane_flow(
+            self.dahua_folder, hour=hour, lane=lane, event_time=event_time,
+            start=start, end=end)
+        if range_requested:
+            return {"start": start, "end": end, "lane": lane,
+                    "count": len(events), "events": events}
+        return {"hour": hour, "lane": lane, "event_time": event_time,
+                "count": len(events), "events": events}
+
+    def _radar_events_get(self, url):
+        query = parse_qs(url.query, keep_blank_values=True, max_num_fields=10)
+        if (set(query) - {"hour", "event_type", "event_time", "start", "end"}
+                or any(len(values) != 1 or not values[0] for values in query.values())):
+            raise ValueError("查询参数无效")
+        hour = query.get("hour", [None])[0]
+        event_time = query.get("event_time", [None])[0]
+        start = query.get("start", [None])[0]
+        end = query.get("end", [None])[0]
+        range_requested = start is not None or end is not None
+        if range_requested:
+            if start is None or end is None or hour is not None or event_time is not None:
+                raise ValueError("查询参数无效")
+        else:
+            if hour is None and event_time is not None:
+                parsed_time = dahua_radar.parse_timestamp(event_time)
+                if parsed_time is None:
+                    raise ValueError("查询参数无效")
+                hour = parsed_time.strftime("%Y-%m-%d-%H")
+        event_type = dahua_radar.resolve_event_type(query.get("event_type", [None])[0])
+        events = dahua_radar.query_radar_events(
+            self.dahua_folder, hour=hour, event_type=event_type, event_time=event_time,
+            start=start, end=end)
+        if range_requested:
+            return {"start": start, "end": end, "event_type": event_type,
+                    "count": len(events), "events": events}
+        return {"hour": hour, "event_type": event_type, "event_time": event_time,
+                "count": len(events), "events": events}
+
+    def _holo_objects_get(self, url):
+        query = parse_qs(url.query, keep_blank_values=True, max_num_fields=10)
+        if (set(query) - {"hour", "event_time", "start", "end"}
+                or any(len(values) != 1 or not values[0] for values in query.values())):
+            raise ValueError("查询参数无效")
+        hour = query.get("hour", [None])[0]
+        event_time = query.get("event_time", [None])[0]
+        start = query.get("start", [None])[0]
+        end = query.get("end", [None])[0]
+        range_requested = start is not None or end is not None
+        if range_requested:
+            if start is None or end is None or hour is not None or event_time is not None:
+                raise ValueError("查询参数无效")
+        else:
+            if hour is None and event_time is not None:
+                parsed_time = dahua_radar.parse_timestamp(event_time)
+                if parsed_time is None:
+                    raise ValueError("查询参数无效")
+                hour = parsed_time.strftime("%Y-%m-%d-%H")
+        frames = dahua_radar.query_holo_objects(
+            self.dahua_folder, hour=hour, event_time=event_time, start=start, end=end)
+        if range_requested:
+            return {"start": start, "end": end, "count": len(frames), "events": frames}
+        return {"hour": hour, "event_time": event_time,
+                "count": len(frames), "events": frames}
+
+    def _radar_image_get(self, url):
+        try:
+            query = parse_qs(url.query, keep_blank_values=True, max_num_fields=5)
+            if (set(query) != {"hour", "sha256"}
+                    or any(len(values) != 1 or not values[0] for values in query.values())):
+                raise ValueError("查询参数无效")
+            image, filename = radar_image.render(
+                self.dahua_folder, query["hour"][0], query["sha256"][0])
+        except ValueError:
+            self._calibration_response(400, {"error": "查询参数无效"})
+            return
+        except LookupError:
+            self._calibration_response(404, {"error": "图片不存在"})
+            return
+        except OSError:
+            self._calibration_response(503, {"error": "查询数据暂时不可用"})
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "image/jpeg")
+        self.send_header("Content-Length", str(len(image)))
+        self.send_header("Content-Disposition", f'inline; filename="{filename}"')
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(image)
+
     def traffic_get(self):
         url = urlsplit(self.path)
         if not url.path.startswith("/api/traffic/"):
             return False
+        if url.path == "/api/traffic/radar-events/image":
+            self._radar_image_get(url)
+            return True
         status, body = 200, {}
         bounds = None
         try:
-            if self.event_store is None:
+            if url.path == "/api/traffic/lane-flow":
+                body = self._lane_flow_get(url)
+            elif url.path == "/api/traffic/radar-events":
+                body = self._radar_events_get(url)
+            elif url.path == "/api/traffic/holo-objects":
+                body = self._holo_objects_get(url)
+            elif self.event_store is None:
                 status, body = 503, {"error": "车辆事件服务尚未启动"}
             elif url.path == "/api/traffic/cameras":
                 body = {"cameras": [camera.status() for camera in self.traffic_cameras]}
@@ -537,6 +664,8 @@ class TrafficHandlerMixin:
             status, body = 400, {"error": "查询参数无效"}
         except sqlite3.Error:
             status, body = 503, {"error": "事件存储暂时不可用"}
+        except OSError:
+            status, body = 503, {"error": "查询数据暂时不可用"}
         if status == 200 and bounds is not None:
             body.update(scope="range", window={key: query[key][0] for key in ("start", "end")},
                         generated_at=datetime.now(timezone.utc).isoformat(timespec="milliseconds"))
