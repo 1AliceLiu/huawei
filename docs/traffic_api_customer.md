@@ -1,10 +1,10 @@
 # 车辆与道路事件查询 API 接入说明
 
-更新日期：2026-12-17
+更新日期：2026-12-18
 
 本版新增 `GET /api/traffic/holo-objects` 查询接口，与现有车辆查询 API（`cameras`、`counts`、`events`）共用同一个入口和同一个 Token：
 
-- `GET /api/traffic/holo-objects`：按小时、按时间段查询全息 `VehicleInOut` 车辆目标流，仅返回 `objects` 中固定 27 个目标字段。
+- `GET /api/traffic/holo-objects`：按小时、按时间段查询全息 `VehicleInOut` 车辆目标流，返回 `objects` 中固定 27 个目标字段；若对象已有确认/继承的车型分类结果，`carType` 替换为分类车型名（字符串）并额外返回 `originalCarType` 原数值。
 - `GET /api/traffic/lane-flow`：按小时、按时间段、按车道查询交通流量统计（每车道 9 个字段）。
 - `GET /api/traffic/radar-events`：按小时、按时间段查询车辆超速、车辆缓行、交通事故三类事件（每事件 27 个字段）。
 
@@ -556,7 +556,8 @@ Authorization: Bearer <TOKEN>
 | `carColor` | string | 车身颜色 |
 | `longitude` | double | 经度（度） |
 | `latitude` | double | 纬度（度） |
-| `carType` | int | 车辆类型枚举值 |
+| `carType` | int 或 string | 车辆类型；未分类/未替换时为设备原枚举值（int），有确认或继承分类结果时为车型名字符串，原值见 `originalCarType` |
+| `originalCarType` | int | 仅 `carType` 被分类结果替换时返回，保存设备原枚举值 |
 | `virtualCoilDirection` | int | 车辆驶入/驶出虚拟线圈状态枚举值 |
 | `distanceToStop` | double | 距停车线距离（米） |
 | `carX` | double | 相对设备/车道中心的横向坐标 X（米） |
@@ -574,6 +575,7 @@ Authorization: Bearer <TOKEN>
 - 单小时/`event_time` 查询响应为 `{"hour","event_time","count","events"}`；`start`/`end` 时间段查询响应为 `{"start","end","count","events"}`，`events` 按事件时间升序。`count` 为帧数（`events` 数组长度），不是目标总数；`objects.length` 也只是该帧的目标条目数，不等于独立目标数（见 9.1）。
 - 按时间段查询示例（推荐使用秒级/短时间段，数据量较大）：`GET /api/traffic/holo-objects?start=2026-12-17T08:54:47%2B08:00&end=2026-12-17T08:54:50%2B08:00`。
 - `objects` 是完整快照，不是增量；同一目标可能因来源不同在同一帧中出现多条（例如 `sensorType=5` 融合与 `sensorType=2` 视频），如需统计独立目标请自行按 `objectId`/`radarId`/`fusionId` 去重。
+- 车型分类结果来自生产 `classifier` 服务（2653、按设备/通道/序列/对象下标对齐）；未命中、时钟未校准或证据不足的对象保留原始数值 `carType`，不会编造分类值。
 - 全息流约每 300ms 一帧，单小时数据量很大且接口未分页；查询较大的小时或时间段会返回很大的 JSON，建议按秒或短时间段查询。
 - 接口只查询已按小时归档的全息文件（`holo-events-YYYY-MM-DD-HH.jsonl`）；更早未单独归档的数据不在本接口返回。晚到帧会追加到对应小时文件；空小时返回 `200` 且 `count=0`。
 - 设备未上报的字段按类型返回默认值：`0`、`0.0`、`""`、`["","",""]` 或 `{"left":0,"top":0,"right":0,"bottom":0}`。

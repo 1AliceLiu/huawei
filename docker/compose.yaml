@@ -21,6 +21,7 @@ services:
     environment:
       NVIDIA_DRIVER_CAPABILITIES: compute,utility,video
       DAHUA_RADAR_DIR: /dahua-radar
+      RADAR_CLASSIFICATION_DIR: /data/radar_classification
     deploy:
       resources:
         reservations:
@@ -69,6 +70,45 @@ services:
       driver: json-file
       options: {max-size: 10m, max-file: "3"}
 
+  classifier:
+    image: ${HUAWEI_IMAGE:-huawei-traffic:repo-20261203}
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 15s
+    command: [python3, -u, radar_classifier.py,
+      --holo-root, /dahua-radar,
+      --output-dir, /data/radar_classification,
+      --model, /app/models/best.pt,
+      --classes, /app/models/classes.json,
+      --device-id, "2653", --channel, "0",
+      --prediction-hz, "5.0", --threads, "8"]
+    volumes:
+      - type: bind
+        source: ./models
+        target: /app/models
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${DAHUA_RADAR_DIR:-../dahua-radar}
+        target: /dahua-radar
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${DATA_DIR:-./data}
+        target: /data
+        bind: {create_host_path: false}
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    healthcheck:
+      test: [CMD, python3, -c, "import json,time; s=json.load(open('/data/radar_classification/status.json')); raise SystemExit(0 if s.get('state') in ('starting','running') and time.time()-s.get('updatedAt',0)<120 else 1)"]
+      interval: 30s
+      timeout: 10s
+      start_period: 60s
+      retries: 3
+    logging:
+      driver: json-file
+      options: {max-size: 10m, max-file: "3"}
+
   ingest:
     image: ${INGEST_IMAGE:-huawei-ingest:20261216-receiver}
     build:
@@ -79,6 +119,8 @@ services:
     user: "10001:10001"
     read_only: true
     tmpfs: [/tmp]
+    environment:
+      DHNSS_MAX_EVENT_AGE_S: "${DHNSS_MAX_EVENT_AGE_S:-300}"
     volumes:
       - type: bind
         source: ${DATA_DIR:-./data}/ingest

@@ -1,4 +1,5 @@
 import base64
+from datetime import datetime, timedelta, timezone
 import hashlib
 import http.client
 import json
@@ -123,6 +124,35 @@ class IngestPushTests(unittest.TestCase):
         }
         payload.update(overrides)
         return payload
+
+    def test_dhnss_stale_backlog_is_ignored_without_disk_write(self):
+        self.server.RequestHandlerClass.max_event_age_s = 300
+        hk = timezone(timedelta(hours=8))
+        now_hk = datetime.now(hk)
+        stale_time = (now_hk - timedelta(hours=12)).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+        fresh_time = now_hk.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+        stale_holo = self.holo_event(eventTime=stale_time, receivedAt=stale_time,
+                                     sequence=9001, frameSequence=9001)
+        status, _, body = self.post(json.dumps(stale_holo, ensure_ascii=False).encode(),
+                                    key="stale-holo-1")
+        self.assertEqual(status, 200)
+        self.assertTrue(body["ignored"])
+        self.assertEqual(body["reason"], "stale_event_time")
+        # Zero disk writes: no holo JSONL, no .seen marker, no key marker.
+        self.assertEqual(list(self.dahua.rglob("*")) if self.dahua.exists() else [], [])
+        self.assertEqual(list(Path(self.folder.name).rglob("*.json")), [])
+        stale_alert = self.dhnss_event()
+        stale_alert["event"]["eventTime"] = stale_time
+        status, _, body = self.post(json.dumps(stale_alert, ensure_ascii=False).encode())
+        self.assertEqual((status, body.get("ignored")), (200, True))
+        self.assertEqual(list(self.dahua.rglob("*")) if self.dahua.exists() else [], [])
+        # Current-time DHNSS holo is accepted and written normally.
+        fresh = self.holo_event(eventTime=fresh_time, receivedAt=fresh_time,
+                                sequence=9002, frameSequence=9002)
+        status, _, body = self.post(json.dumps(fresh, ensure_ascii=False).encode())
+        self.assertEqual(status, 201)
+        hour = now_hk.strftime("%Y-%m-%d-%H")
+        self.assertEqual(len(self.holo_records(hour)), 1)
 
     def test_holo_frame_is_saved_to_separate_file_and_not_raw_events(self):
         body = json.dumps(self.holo_event(), ensure_ascii=False).encode()

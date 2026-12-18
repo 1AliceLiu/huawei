@@ -358,8 +358,58 @@ def holo_object(item):
     return result
 
 
-def query_holo_objects(root, hour=None, event_time=None, start=None, end=None):
+def classification_frame_key(payload):
+    device = str(payload.get("deviceId", ""))
+    channel = payload.get("channel", 0)
+    try:
+        channel = int(channel)
+    except (TypeError, ValueError):
+        channel = 0
+    sequence = payload.get("frameSequence")
+    if sequence is None:
+        sequence = payload.get("sequence")
+    if sequence is None:
+        sequence = ""
+    return (device, channel, str(sequence), str(payload.get("eventTime", "")))
+
+
+def holo_classification_path(root, hour_key):
+    return Path(root) / hour_key[:10] / f"holo-classification-{hour_key}.jsonl"
+
+
+def load_holo_classification(root, hour_key):
+    path = holo_classification_path(root, hour_key)
+    index = {}
+    if not path.is_file():
+        return index
+    try:
+        with path.open(encoding="utf-8") as file:
+            for line in file:
+                if not line.strip():
+                    continue
+                try:
+                    entry = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(entry, dict) or not entry.get("carTypeReplaced"):
+                    continue
+                object_index = entry.get("object_index")
+                if not isinstance(object_index, int):
+                    continue
+                key = classification_frame_key(entry)
+                index.setdefault(key, {})[object_index] = entry
+    except OSError:
+        return {}
+    return index
+
+
+def query_holo_objects(root, hour=None, event_time=None, start=None, end=None,
+                       classification_dir=None):
     plan = _query_plan(hour, event_time, start, end)
+    classification_maps = {}
+    if classification_dir is not None:
+        for hour_key in plan["hours"]:
+            classification_maps[hour_key] = load_holo_classification(classification_dir, hour_key)
     results = []
     for hour_key in plan["hours"]:
         path = holo_events_path(root, hour_key)
@@ -378,12 +428,25 @@ def query_holo_objects(root, hour=None, event_time=None, start=None, end=None):
                 if not _event_matches_time(payload.get("eventTime"), plan):
                     continue
                 objects = payload.get("objects")
+                entries = classification_maps.get(hour_key, {}).get(
+                    classification_frame_key(payload), {}) if classification_maps else {}
+                converted = []
+                if isinstance(objects, list):
+                    for index, item in enumerate(objects):
+                        if not isinstance(item, dict):
+                            continue
+                        result = holo_object(item)
+                        entry = entries.get(index)
+                        if entry and isinstance(entry.get("carType"), str) and entry["carType"]:
+                            result["originalCarType"] = item.get(
+                                "carType", entry.get("originalCarType", 0))
+                            result["carType"] = entry["carType"]
+                        converted.append(result)
                 results.append({
                     "eventTime": payload.get("eventTime", ""),
                     "deviceId": payload.get("deviceId", ""),
                     "channel": payload.get("channel", 0),
-                    "objects": [holo_object(item) for item in objects if isinstance(item, dict)]
-                               if isinstance(objects, list) else [],
+                    "objects": converted,
                 })
     if plan["range"]:
         results.sort(key=lambda item: _time_sort_key(item.get("eventTime")))

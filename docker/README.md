@@ -44,6 +44,14 @@ install -d -o 10001 -g 10001 ../dahua-radar
 
 新克隆仓库时需从安全的项目备份恢复 `.env`、config/models/private/runtime/data；这些私有配置和大文件不进入 Git。只有代码克隆不包含业务状态。不要将真实 token、私钥或 RTSP 凭据提交仓库。
 
+## 2653 车型分类替换
+
+`classifier` 服务与 `worker` 使用同一镜像，无对外端口，只读挂载 `models` 与 `dahua-radar`，向共享 `data/radar_classification/` 追加紧凑分类索引 `holo-classification-YYYY-MM-DD-HH.jsonl`。它 tail 当前小时全息文件，用同一 `best.pt` 在 CPU 上推理 2653 辅流并按手册状态机输出替换结果（`confirmed`/`inherited`）；`provisional`/`unknown` 不替换。
+
+`worker` 的 `GET /api/traffic/holo-objects` 读取该索引：命中的对象 `carType` 变为分类车型名，并附带 `originalCarType` 原值；未命中或未校准的对象保持原始 27 字段与数值 `carType`。原始 `dahua-radar/` 全息文件只读不改；分类索引仅保存替换条目，避免复制整份大文件。`classifier` 健康检查看 `/data/radar_classification/status.json` 的更新时间；没有实时雷达数据时服务保持运行但不产生替换记录。
+
+回滚：`cd docker && docker compose stop classifier`，恢复旧 `HUAWEI_IMAGE` 后仅重建 worker（`docker compose up -d --no-deps worker`）并 reload gateway；如需清除本次索引，核对后移走 `data/radar_classification/`。
+
 ## 接收外部推送
 
 网关在 `https://supervisor-cx5200-v5.tailb2db87.ts.net:10000/api/traffic/ingest` 接收 JSON POST，与客户查询 API 共用 10000 端口和 Bearer token，只允许 POST：
@@ -82,6 +90,7 @@ dahua-radar/
 - 10 MiB 请求体上限约对应 7.5 MB 的 JPEG 图片（Base64 会膨胀约 4/3）。
 - 同一消息 sha256 重试返回 200 `duplicate=true` 且不重复写入；`imageBase64` 解码失败或类型异常仍接收，保留原 `imageBase64` 并写 `imageError`（`invalid_base64` / `invalid_image_type`）。
 - 进程在 JSONL 与 `.seen` 之间崩溃时重试可能多写一行，消费端可按 `sha256` 去重。
+- 为防止上游重放历史积压写满磁盘，ingest 在写盘前按事件时间过滤 DHNSS：`event_datetime` 早于当前香港时间 `DHNSS_MAX_EVENT_AGE_S`（默认 300 秒，compose 可配）的消息直接返回 `200 {"accepted":true,"ignored":true,"reason":"stale_event_time"}`，不写 raw/holo JSONL、不落图片、不写 `.seen` 或 idempotency key；当前时间消息正常 201 落盘。设为 `0` 可关闭过滤。
 - 非 DHNSS 消息仍写入 `docker/data/ingest/YYYY-MM-DD.jsonl`。
 
 ### 车道车流量查询

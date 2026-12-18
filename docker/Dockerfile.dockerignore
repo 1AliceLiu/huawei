@@ -21,3 +21,5 @@
 !pcu.py
 !dahua_radar.py
 !radar_image.py
+!radar_classifier.py
+!radar_classifier_core.py

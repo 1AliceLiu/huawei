@@ -16,7 +16,12 @@ class TrafficQueryTests(unittest.TestCase):
         self.addCleanup(self.folder.cleanup)
         self.dahua = Path(self.folder.name) / "dahua-radar"
         self.dahua.mkdir(parents=True)
+        self.classification = Path(self.folder.name) / "radar_classification"
+        self.classification.mkdir(parents=True)
         patcher = patch.object(MJPEGHandler, "dahua_folder", self.dahua)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        patcher = patch.object(MJPEGHandler, "radar_classification_dir", self.classification)
         patcher.start()
         self.addCleanup(patcher.stop)
         self.server = serve("127.0.0.1", 0)
@@ -238,6 +243,52 @@ class TrafficQueryTests(unittest.TestCase):
         for query in ("", "hour=bad&hour=2026-12-17-08", "hour="):
             status, _ = self.request("/api/traffic/holo-objects?" + query)
             self.assertEqual(status, 400, query)
+
+    def test_holo_objects_replaces_car_type_from_classification_index(self):
+        first_objects = [
+            {"objectId": 101, "objectType": "Vehicle", "sensorType": 5,
+             "carType": 1, "radarId": 8, "bbox": {"left": 10, "top": 20, "right": 30, "bottom": 40}},
+            {"objectId": 102, "objectType": "Vehicle", "sensorType": 5,
+             "carType": 9, "radarId": 9, "bbox": {"left": 50, "top": 60, "right": 70, "bottom": 80}},
+        ]
+        second_objects = [{"objectId": 103, "objectType": "Vehicle", "sensorType": 5,
+                           "carType": 4, "bbox": {"left": 1, "top": 1, "right": 2, "bottom": 2}}]
+        records = [
+            {"type": "holo", "name": "VehicleInOut", "deviceId": "2653", "channel": 0,
+             "eventTime": "2026-12-17 18:06:19.180", "sequence": 7001, "frameSequence": 7001,
+             "objects": first_objects},
+            {"type": "holo", "name": "VehicleInOut", "deviceId": "2653", "channel": 0,
+             "eventTime": "2026-12-17 18:06:19.480", "sequence": 7002, "frameSequence": 7002,
+             "objects": second_objects},
+        ]
+        self.write_holo_hour("2026-12-17-18", records)
+        index_path = self.classification / "2026-12-17" / "holo-classification-2026-12-17-18.jsonl"
+        index_path.parent.mkdir(parents=True)
+        index_path.write_text(
+            json.dumps({"deviceId": "2653", "channel": 0, "eventTime": "2026-12-17 18:06:19.180",
+                        "sequence": 7001, "frameSequence": 7001, "object_index": 0,
+                        "carType": "Franchised Bus", "carTypeReplaced": True,
+                        "originalCarType": 1, "aiClass": "Franchised Bus",
+                        "aiStatus": "confirmed"}, ensure_ascii=False) + "\n" +
+            "not-json\n" +
+            json.dumps({"deviceId": "2653", "channel": 0, "eventTime": "2026-12-17 18:06:19.480",
+                        "sequence": 7002, "frameSequence": 7002, "object_index": 0,
+                        "carType": "Taxi", "carTypeReplaced": False, "originalCarType": 4},
+                       ensure_ascii=False) + "\n",
+            encoding="utf-8")
+        status, body = self.request("/api/traffic/holo-objects?hour=2026-12-17-18")
+        self.assertEqual(status, 200)
+        self.assertEqual(body["count"], 2)
+        replaced = body["events"][0]["objects"][0]
+        self.assertEqual(replaced["carType"], "Franchised Bus")
+        self.assertEqual(replaced["originalCarType"], 1)
+        untouched = body["events"][0]["objects"][1]
+        self.assertEqual(untouched["carType"], 9)
+        self.assertNotIn("originalCarType", untouched)
+        self.assertEqual(len(untouched), len(HOLO_OBJECT_FIELDS) - 1 + 1)  # 27 fixed fields
+        self.assertEqual(len(untouched), 27)
+        # carTypeReplaced=False entries must not change output.
+        self.assertEqual(body["events"][1]["objects"][0]["carType"], 4)
 
     def test_radar_events_query_three_types_with_exact_fields(self):
         common = {

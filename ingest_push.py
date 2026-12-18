@@ -1,6 +1,6 @@
 """Append-only HTTP sink for JSON data pushed by external systems."""
 import argparse
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import os
@@ -19,11 +19,16 @@ def reject_constant(value):
     raise ValueError(f"Invalid JSON constant: {value}")
 
 
+TZ_HK = timezone(timedelta(hours=8))
+
+
 class IngestHandler(BaseHTTPRequestHandler):
     folder = Path("/data/ingest")
     dahua_folder = Path("/dahua-radar")
     lock = threading.Lock()
     timeout = 10
+    # Reject DHNSS backlog older than this many seconds; 0/None disables.
+    max_event_age_s = None
 
     def log_message(self, *args):
         pass
@@ -94,6 +99,21 @@ class IngestHandler(BaseHTTPRequestHandler):
                     return self._reply(200, {"accepted": True, "duplicate": True,
                                              "sha256": digest, "received_at": saved.get("received_at")})
             if isinstance(payload, dict) and payload.get("source") == "DHNSS":
+                max_age = self.max_event_age_s
+                if max_age:
+                    event_dt = dahua_radar.event_datetime(payload)
+                    if event_dt.tzinfo is None:
+                        event_dt = event_dt.replace(tzinfo=TZ_HK)
+                    else:
+                        event_dt = event_dt.astimezone(TZ_HK)
+                    age_s = (now.astimezone(TZ_HK) - event_dt).total_seconds()
+                    if age_s > max_age:
+                        return self._reply(200, {
+                            "accepted": True, "duplicate": False, "ignored": True,
+                            "reason": "stale_event_time",
+                            "event_age_s": round(age_s, 3),
+                            "sha256": digest,
+                        })
                 try:
                     result = dahua_radar.store_event(
                         self.dahua_folder, payload, digest, received_at,
@@ -136,11 +156,22 @@ class IngestHandler(BaseHTTPRequestHandler):
                                  "sha256": digest, "received_at": received_at})
 
 
-def create_server(folder, host="127.0.0.1", port=0, dahua_folder=None):
+def create_server(folder, host="127.0.0.1", port=0, dahua_folder=None,
+                  max_event_age_s=None):
     if dahua_folder is None:
         dahua_folder = Path(folder) / "dahua-radar"
+    if max_event_age_s is None:
+        raw_age = os.environ.get("DHNSS_MAX_EVENT_AGE_S", "").strip()
+        if raw_age:
+            try:
+                max_event_age_s = int(raw_age)
+            except ValueError:
+                max_event_age_s = None
+    if max_event_age_s is not None and max_event_age_s <= 0:
+        max_event_age_s = None
     handler = type("Handler", (IngestHandler,),
-                   {"folder": Path(folder), "dahua_folder": Path(dahua_folder)})
+                   {"folder": Path(folder), "dahua_folder": Path(dahua_folder),
+                    "max_event_age_s": max_event_age_s})
     server = ThreadingHTTPServer((host, port), handler)
     server.daemon_threads = True
     return server

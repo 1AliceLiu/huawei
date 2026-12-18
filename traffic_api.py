@@ -432,6 +432,8 @@ class TrafficHandlerMixin:
     event_store = None
     pcu_calculator = None
     dahua_folder = Path(os.environ.get("DAHUA_RADAR_DIR", "/dahua-radar"))
+    radar_classification_dir = Path(os.environ.get(
+        "RADAR_CLASSIFICATION_DIR", "/data/radar_classification"))
 
     def _add_pcu(self, body):
         """Attach pcu to each camera in a counts response."""
@@ -568,7 +570,8 @@ class TrafficHandlerMixin:
                     raise ValueError("查询参数无效")
                 hour = parsed_time.strftime("%Y-%m-%d-%H")
         frames = dahua_radar.query_holo_objects(
-            self.dahua_folder, hour=hour, event_time=event_time, start=start, end=end)
+            self.dahua_folder, hour=hour, event_time=event_time, start=start, end=end,
+            classification_dir=self.radar_classification_dir)
         if range_requested:
             return {"start": start, "end": end, "count": len(frames), "events": frames}
         return {"hour": hour, "event_time": event_time,
