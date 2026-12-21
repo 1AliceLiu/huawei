@@ -464,6 +464,14 @@ class TestBCleaningBoundariesIsolation(unittest.TestCase):
             self.assertFalse(res_later.duplicate)
             self.assertEqual(res_later.output_record["objects"][0]["aiStatus"], "unknown")
 
+    def test_delay_queue_policy(self):
+        from radar_classifier import classification_delay_seconds
+        self.assertEqual(classification_delay_seconds(None), 1.5)
+        self.assertEqual(classification_delay_seconds(-1.3), 1.55)
+        self.assertEqual(classification_delay_seconds(-1.4), 1.65)
+        self.assertEqual(classification_delay_seconds(0.5), 0.0)
+        self.assertEqual(classification_delay_seconds(-30.0), 5.0)
+
     def test_B06_model_class_consistency(self):
         classes = {int(k): v for k, v in json.loads((ROOT / "docker/models/classes.json").read_text()).items()}
         self.assertEqual(classes, CLASS_NAMES)

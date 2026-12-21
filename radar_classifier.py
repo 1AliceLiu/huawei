@@ -458,6 +458,18 @@ def atomic_write_json(path: Path, data: dict):
     tmp.replace(path)
 
 
+CLASSIFY_DELAY_MARGIN_S = 0.25
+CLASSIFY_MAX_DELAY_S = 5.0
+CLASSIFY_FALLBACK_DELAY_S = 1.5
+MAX_PENDING_FRAMES = 200
+
+
+def classification_delay_seconds(offset):
+    if offset is None:
+        return CLASSIFY_FALLBACK_DELAY_S
+    return max(0.0, min(CLASSIFY_MAX_DELAY_S, -float(offset) + CLASSIFY_DELAY_MARGIN_S))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--holo-root", type=Path, default=Path("/dahua-radar"))
@@ -523,6 +535,10 @@ def main():
     entries_written = 0
     entries_frames = 0
     last_processed_event_time = None
+    pending = deque()
+    pending_dropped = 0
+    max_pending_depth = 0
+    max_queue_wait_ms = 0.0
 
     def write_classification_entries(result, event_ts):
         nonlocal entries_written, entries_frames
@@ -600,11 +616,58 @@ def main():
                 "lastPredictionWall": predictor.last_pred_wall,
             },
             "offset": calibrator.snapshot(),
+            "queue": {
+                "depth": len(pending), "maxDepth": max_pending_depth,
+                "dropped": pending_dropped,
+                "maxQueueWaitMs": round(max_queue_wait_ms, 1),
+                "policy": "dynamic max(0, -offset+0.25s); fallback 1.5s; cap 5s",
+            },
             "maxIngestToReadMs": round(max_poll_delay, 3),
             "errors": {"frameErrors": frame_errors,
                        "predictorErrors": predictor.errors,
                        "decodeErrors": source.errors},
         }
+
+    def process_pending_entry(entry, offset):
+        nonlocal frame_errors, last_processed_event_time, max_queue_wait_ms
+        record = entry["record"]
+        read_wall = entry["read_wall"]
+        read_perf = entry["read_perf"]
+        parse_perf = entry["parse_perf"]
+        now_wall = time.time()
+        snap = buffer.snapshot()
+        queue_wait_ms = max(0.0, (now_wall - read_wall) * 1000.0)
+        max_queue_wait_ms = max(max_queue_wait_ms, queue_wait_ms)
+        try:
+            result = classifier.process_record(
+                record, read_wall=read_wall, read_perf=read_perf,
+                parse_perf=parse_perf, now_wall=now_wall,
+                offset=offset, predictions=snap)
+        except Exception as error:
+            frame_errors += 1
+            print(f"[error] process {record.get('eventTime')}: {type(error).__name__}: {error}",
+                  flush=True)
+            return
+        if result.duplicate:
+            stats.counts["frames_duplicate"] += 1
+            return
+        if result.ignored_reason:
+            stats.counts["frames_ignored"] += 1
+            return
+        write_classification_entries(result, entry["event_ts"])
+        last_processed_event_time = record.get("eventTime")
+        stats.add_result(result, record, read_wall)
+        stats.add_latency("queue.wall_wait_ms", queue_wait_ms)
+
+    def drain_pending(force=False):
+        while pending:
+            offset = calibrator.current_offset()
+            delay = classification_delay_seconds(offset)
+            now = time.time()
+            if not force and now < pending[0]["event_ts"] + delay:
+                break
+            entry = pending.popleft()
+            process_pending_entry(entry, offset)
 
     atomic_write_json(stats_path, status_payload("starting"))
     while not stop_event.is_set():
@@ -627,33 +690,26 @@ def main():
             if str(record.get("deviceId")) != str(args.device_id) or int(record.get("channel", 0)) != args.channel:
                 stats.counts["frames_filtered_other_device"] += 1
                 continue
+            try:
+                event_ts = parse_event_time(record.get("eventTime"))
+            except Exception as error:
+                frame_errors += 1
+                print(f"[error] eventTime {record.get('eventTime')}: {type(error).__name__}: {error}",
+                      flush=True)
+                continue
             calibrator.add_record(record)
-            preds = buffer.snapshot()
-            now_wall = time.time()
             received_epoch = parse_time(record.get("received_at")) or parse_time(record.get("receivedAt"))
             if received_epoch:
                 max_poll_delay = max(max_poll_delay, (read_wall - received_epoch) * 1000.0)
-            parse_perf = time.perf_counter()
-            try:
-                result = classifier.process_record(
-                    record, read_wall=read_wall, read_perf=read_perf,
-                    parse_perf=parse_perf, now_wall=now_wall,
-                    offset=calibrator.current_offset(), predictions=preds)
-            except Exception as error:
-                frame_errors += 1
-                print(f"[error] process {record.get('eventTime')}: {type(error).__name__}: {error}",
-                      flush=True)
-                continue
-            if result.duplicate:
-                stats.counts["frames_duplicate"] += 1
-                continue
-            if result.ignored_reason:
-                stats.counts["frames_ignored"] += 1
-                continue
-            event_ts = parse_event_time(record.get("eventTime"))
-            write_classification_entries(result, event_ts)
-            last_processed_event_time = record.get("eventTime")
-            stats.add_result(result, record, read_wall)
+            pending.append({
+                "record": record, "event_ts": event_ts, "read_wall": read_wall,
+                "read_perf": read_perf, "parse_perf": time.perf_counter(),
+            })
+            if len(pending) > MAX_PENDING_FRAMES:
+                pending.popleft()
+                pending_dropped += 1
+            max_pending_depth = max(max_pending_depth, len(pending))
+        drain_pending()
         now = time.time()
         if now - last_stats >= args.stats_interval:
             atomic_write_json(stats_path, status_payload("running"))
@@ -665,11 +721,13 @@ def main():
                   f"objs={stats.counts['objects_total']} "
                   f"replaced={stats.counts['objects_replaced_car_type']} "
                   f"entries={entries_written} offset={offset_text} "
+                  f"qdepth={len(pending)} qdropped={pending_dropped} "
                   f"preds={predictor.pred_count} pred_connected={source.connected}", flush=True)
             last_pred_log = now
         if not lines:
             time.sleep(args.poll_interval)
 
+    drain_pending(force=True)
     end_wall = time.time()
     payload = status_payload("stopped")
     payload["endedAt"] = end_wall
