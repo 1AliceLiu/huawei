@@ -259,7 +259,7 @@ https://192.168.1.25:18090/api/traffic/events
 ```
 
 - 未授权返回 401；只允许 GET。
-- `/counts` 支持 `camera_id`，以及成对的 `start`/`end`（ISO 8601，带时区，左闭右开）。
+- `/counts` 支持 `camera_id`、`camera_name`（如 `T2751`、`radar1`），以及成对的 `start`/`end`（ISO 8601，带时区，左闭右开）；`radar1` 返回 lane-flow 每车道小时统计 `laneFlow`。
 - 北京时间 12月1日到12月2日：
 
 ```text

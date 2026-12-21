@@ -98,10 +98,12 @@ class TrafficQueryTests(unittest.TestCase):
             "/api/traffic/lane-flow?event_time=" + quote("2026-12-16 15:56:56"))
         self.assertEqual((status, body["count"]), (200, 0))
 
-        for query in ("hour=bad", "hour=2026-12-16-15&lane=5",
+        for query in ("hour=bad", "hour=2026-12-16-15&lane=0",
                       "hour=2026-12-16-15&foo=1", "hour=2026-12-16-15&event_time=bad"):
             status, _ = self.request("/api/traffic/lane-flow?" + query)
             self.assertEqual(status, 400, query)
+        status, body = self.request("/api/traffic/lane-flow?hour=2026-12-16-15&lane=5")
+        self.assertEqual((status, body["count"], body["events"]), (200, 0, []))
         status, body = self.request("/api/traffic/lane-flow?hour=2026-12-16-16")
         self.assertEqual((status, body["count"]), (200, 0))
 
@@ -134,7 +136,7 @@ class TrafficQueryTests(unittest.TestCase):
         status, body = self.request("/api/traffic/lane-flow?" + utc)
         self.assertEqual((status, body["count"]), (200, 2))
         self.assertEqual(list(body["events"][0]["trafficFlow"]),
-                         ["eventTime", "lane1", "lane2", "lane3", "lane4"])
+                         ["eventTime", "lane1"])
 
         boundary = urlencode({"start": "2026-12-16T15:00:00+08:00",
                               "end": "2026-12-16T15:30:00+08:00"})
@@ -150,6 +152,28 @@ class TrafficQueryTests(unittest.TestCase):
                         "event_time": "2026/12/16 15:00:00"}):
             status, _ = self.request("/api/traffic/lane-flow?" + urlencode(params))
             self.assertEqual(status, 400, params)
+
+    def test_lane_flow_lanes_follow_source_lane_numbers(self):
+        record = {
+            "source": "DHNSS", "deviceId": "2653", "channel": 0,
+            "eventName": "交通流量统计", "eventTypeString": "trafficFlowState",
+            "event": {"eventName": "交通流量统计", "eventTime": "2026/12/16 15:30:00",
+                      "flowStates": [{"lane": 1, "vehicles": 2},
+                                     {"lane": 5, "vehicles": 4, "averageSpeed": 52.5}]},
+            "trafficFlow": {"eventTime": "2026/12/16 15:30:00", "lane1": [], "lane2": []},
+        }
+        self.write_hour("2026-12-16-15", [record])
+        status, body = self.request("/api/traffic/lane-flow?hour=2026-12-16-15")
+        self.assertEqual(status, 200)
+        flow = body["events"][0]["trafficFlow"]
+        self.assertEqual(list(flow), ["eventTime", "lane1", "lane5"])
+        self.assertEqual(flow["lane5"][0]["vehicles"], 4)
+        status, body = self.request("/api/traffic/lane-flow?hour=2026-12-16-15&lane=5")
+        self.assertEqual(status, 200)
+        self.assertEqual(list(body["events"][0]["trafficFlow"]), ["eventTime", "lane5"])
+        self.assertEqual(body["events"][0]["trafficFlow"]["lane5"][0]["averageSpeed"], 52.5)
+        status, body = self.request("/api/traffic/lane-flow?hour=2026-12-16-15&lane=2")
+        self.assertEqual((status, body["count"], body["events"]), (200, 0, []))
 
     def test_holo_objects_query_only_returns_fixed_object_fields_and_time_ranges(self):
         def holo(event_time, objects, **extra):
@@ -290,7 +314,7 @@ class TrafficQueryTests(unittest.TestCase):
         # carTypeReplaced=False entries must not change output.
         self.assertEqual(body["events"][1]["objects"][0]["carType"], 4)
 
-    def test_radar_events_query_three_types_with_exact_fields(self):
+    def test_radar_events_query_two_types_with_exact_fields_and_totals(self):
         common = {
             "eventType": 0, "eventName": "", "plateNumber": "", "plateType": "",
             "plateColor": "", "vehicleColor": "", "vehicleType": "", "vehicleSize": "",
@@ -335,58 +359,128 @@ class TrafficQueryTests(unittest.TestCase):
             self.write_hour(hour, items)
 
         status, body = self.request("/api/traffic/radar-events?hour=2026-12-16-16")
-        self.assertEqual((status, body["count"]), (200, 2))
-        self.assertEqual([e["eventTypeString"] for e in body["events"]],
-                         ["trafficSmallDisplacement", "trafficAccident"])
+        self.assertEqual((status, body["count"], body["overspeed"], body["accident"]),
+                         (200, 1, 0, 1))
+        self.assertEqual([e["eventTypeString"] for e in body["events"]], ["trafficAccident"])
         self.assertEqual(list(body["events"][0]), ["eventName", "eventTypeString", "event", "imageUrl"])
         self.assertEqual(body["events"][0]["imageUrl"], "")
         expected_event_keys = [name for name, _ in RADAR_EVENT_FIELDS]
         self.assertEqual(list(body["events"][0]["event"]), expected_event_keys)
-        self.assertEqual(body["events"][0]["event"]["receiveTime"], "2026-12-16 16:02:33.286")
+        self.assertEqual(body["events"][0]["event"]["receiveTime"], "2026-12-16 16:10:11.698")
 
         status, body = self.request(
             "/api/traffic/radar-events?hour=2026-12-16-12&event_type=overspeed")
-        self.assertEqual((status, body["count"]), (200, 1))
+        self.assertEqual((status, body["count"], body["overspeed"], body["accident"]),
+                         (200, 1, 1, 0))
         self.assertEqual(body["event_type"], "trafficOverspeed")
         self.assertEqual(body["events"][0]["event"]["speed"], 92)
-        status, body = self.request(
+        status, _ = self.request(
             "/api/traffic/radar-events?hour=2026-12-16-16&event_type=" + quote("车辆缓行"))
-        self.assertEqual((status, body["count"]), (200, 1))
-        self.assertEqual(body["events"][0]["event"]["speed"], 27)
+        self.assertEqual(status, 400)
+        status, body = self.request("/api/traffic/radar-events?hour=2026-12-16-16&event_type=slow")
+        self.assertEqual(status, 400)
         status, body = self.request(
             "/api/traffic/radar-events?event_time=" + quote("2026/12/16 16:10:10") + "&event_type=accident")
         self.assertEqual((status, body["hour"], body["count"]), (200, "2026-12-16-16", 1))
         self.assertEqual(body["events"][0]["event"]["illegalPlace"], "BL08CC1RAJ00187")
 
         for query in ("hour=bad", "hour=2026-12-16-16&event_type=foo",
+                      "hour=2026-12-16-16&event_type=slow",
                       "hour=2026-12-16-16&event_time=bad",
                       "hour=2026-12-16-16&unknown=1"):
             status, _ = self.request("/api/traffic/radar-events?" + query)
             self.assertEqual(status, 400, query)
         status, body = self.request("/api/traffic/radar-events?hour=2026-12-16-17")
-        self.assertEqual((status, body["count"]), (200, 0))
+        self.assertEqual((status, body["count"], body["overspeed"], body["accident"]),
+                         (200, 0, 0, 0))
 
         query = urlencode({"start": "2026-12-16T15:00:00+08:00",
                            "end": "2026-12-16T17:00:00+08:00"})
         status, body = self.request("/api/traffic/radar-events?" + query)
         self.assertEqual(status, 200)
-        self.assertEqual(list(body), ["start", "end", "event_type", "count", "events"])
-        self.assertEqual(body["count"], 2)
-        self.assertEqual([e["eventTypeString"] for e in body["events"]],
-                         ["trafficSmallDisplacement", "trafficAccident"])
-        status, body = self.request(
-            "/api/traffic/radar-events?" + query + "&event_type=slow")
-        self.assertEqual((status, body["count"]), (200, 1))
+        self.assertEqual(list(body), ["start", "end", "event_type", "count",
+                                      "overspeed", "accident", "events"])
+        self.assertEqual((body["count"], body["overspeed"], body["accident"]), (1, 0, 1))
+        self.assertEqual([e["eventTypeString"] for e in body["events"]], ["trafficAccident"])
+        status, _ = self.request("/api/traffic/radar-events?" + query + "&event_type=slow")
+        self.assertEqual(status, 400)
         utc = urlencode({"start": "2026-12-16T07:00:00Z", "end": "2026-12-16T09:00:00Z",
                          "event_type": "accident"})
         status, body = self.request("/api/traffic/radar-events?" + utc)
-        self.assertEqual((status, body["count"]), (200, 1))
+        self.assertEqual((status, body["count"], body["overspeed"], body["accident"]),
+                         (200, 1, 0, 1))
         for params in ({"start": "2026-12-16T15:00:00+08:00"},
                        {"start": "2026-12-16T17:00:00+08:00", "end": "2026-12-16T15:00:00+08:00"},
                        {"hour": "2026-12-16-16", "start": "2026-12-16T15:00:00+08:00",
                         "end": "2026-12-16T17:00:00+08:00"}):
             status, _ = self.request("/api/traffic/radar-events?" + urlencode(params))
             self.assertEqual(status, 400, params)
+
+    def test_traffic_events_reports_overspeed_accident_and_cumulative_counts(self):
+        common = {
+            "eventType": 0, "eventName": "", "plateNumber": "", "plateType": "",
+            "plateColor": "", "vehicleColor": "", "vehicleType": "", "vehicleSize": "",
+            "vehicleLogo": "", "boundingLeft": 0, "boundingTop": 0, "boundingRight": 0,
+            "boundingBottom": 0, "centerX": 0, "centerY": 0, "bboxSource": "original",
+            "speed": 0, "drivingDirection": "Approach", "gpsLongitude": 0.0,
+            "gpsLatitude": 0.0, "gpsAltitude": 0.0, "gpsSpeed": 0.0, "gpsBearing": 0.0,
+            "lane": 1, "illegalPlace": "", "eventTime": "", "receiveTime": "",
+        }
+        rows = {
+            "2026-12-16-12": [{
+                "source": "DHNSS", "deviceId": "2653", "channel": 0,
+                "alarmTypeHex": "0x106", "eventName": "超速",
+                "eventTypeString": "trafficOverspeed",
+                "event": {**common, "eventType": 262, "eventName": "超速", "speed": 92,
+                          "eventTime": "2026/12/16 12:03:49",
+                          "receiveTime": "2026-12-16 12:05:52.642"},
+            }],
+            "2026-12-16-16": [
+                {"source": "DHNSS", "deviceId": "2653", "channel": 0,
+                 "alarmTypeHex": "0x40c", "eventName": "车辆缓行",
+                 "eventTypeString": "trafficSmallDisplacement",
+                 "event": {**common, "eventType": 1036, "eventName": "车辆缓行", "speed": 27,
+                           "eventTime": "2026/12/16 16:02:32",
+                           "receiveTime": "2026-12-16 16:02:33.286"}},
+                {"source": "DHNSS", "deviceId": "2653", "channel": 0,
+                 "alarmTypeHex": "0x16", "eventName": "交通事故",
+                 "eventTypeString": "trafficAccident",
+                 "event": {**common, "eventType": 22, "eventName": "交通事故",
+                           "eventTime": "2026/12/16 16:10:10",
+                           "receiveTime": "2026-12-16 16:10:11.698"}},
+            ],
+        }
+        for hour, items in rows.items():
+            self.write_hour(hour, items)
+
+        status, body = self.request("/api/traffic/events")
+        self.assertEqual(status, 200)
+        self.assertEqual((body["scope"], body["event_type"], body["count"],
+                          body["overspeed"], body["accident"]), ("all_time", None, 2, 1, 1))
+        self.assertEqual([e["eventTypeString"] for e in body["events"]],
+                         ["trafficOverspeed", "trafficAccident"])
+
+        query = urlencode({"start": "2026-12-16T16:00:00+08:00",
+                           "end": "2026-12-16T17:00:00+08:00"})
+        status, body = self.request("/api/traffic/events?" + query)
+        self.assertEqual(status, 200)
+        self.assertEqual((body["scope"], body["count"], body["overspeed"], body["accident"]),
+                         ("range", 1, 0, 1))
+        self.assertEqual(body["window"], {"start": "2026-12-16T16:00:00+08:00",
+                                          "end": "2026-12-16T17:00:00+08:00"})
+        self.assertEqual([e["eventTypeString"] for e in body["events"]], ["trafficAccident"])
+
+        status, body = self.request(
+            "/api/traffic/events?hour=2026-12-16-12&event_type=accident")
+        self.assertEqual(status, 200)
+        self.assertEqual((body["scope"], body["hour"], body["count"],
+                          body["overspeed"], body["accident"]), ("hour", "2026-12-16-12", 0, 1, 0))
+        status, body = self.request("/api/traffic/events?event_time=" + quote("2026/12/16 16:10:10"))
+        self.assertEqual((status, body["scope"], body["hour"], body["accident"]),
+                         (200, "hour", "2026-12-16-16", 1))
+        for query in ("event_type=slow", "hour=bad", "start=2026-12-16T16:00:00%2B08:00"):
+            status, _ = self.request("/api/traffic/events?" + query)
+            self.assertEqual(status, 400, query)
 
 
 if __name__ == "__main__":

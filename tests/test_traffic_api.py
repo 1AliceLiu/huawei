@@ -267,7 +267,8 @@ class TrafficAPITests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual([e["event_id"] for e in second["events"]], [4])
         self.assertFalse(second["has_more"])
-        utc = self.get_api("events", start="2026-12-01T01:00:00Z", end="2026-12-01T05:00:00Z")[1]
+        utc = self.get_api("events", after=0, limit=1000,
+                           start="2026-12-01T01:00:00Z", end="2026-12-01T05:00:00Z")[1]
         self.assertEqual(utc["events"], first["events"] + second["events"])
         self.assertEqual(utc["events"][0]["crossed_at"], "2026-12-01T01:00:00.000+00:00")
 
@@ -281,7 +282,7 @@ class TrafficAPITests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual([e["event_id"] for e in body["events"]], [4])
         tiny = dict(start="2026-12-01T09:00:00.000001+08:00", end="2026-12-01T09:00:00.001001+08:00")
-        status, body = self.get_api("events", **tiny)
+        status, body = self.get_api("events", after=0, limit=100, **tiny)
         self.assertEqual(status, 200)
         self.assertEqual([e["event_id"] for e in body["events"]], [3])
         empty = dict(start="2026-11-30T00:00:00+08:00", end="2026-12-01T00:00:00+08:00")

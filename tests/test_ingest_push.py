@@ -401,7 +401,7 @@ class IngestPushTests(unittest.TestCase):
         self.assertEqual(flow["lane2"][0]["vehicles"], 1)
         self.assertEqual(flow["lane4"][0]["vehicles"], 10)
 
-    def test_traffic_flow_groups_lanes_and_ignores_out_of_range(self):
+    def test_traffic_flow_groups_lanes_present_and_ignores_invalid_lane(self):
         payload = {
             "eventName": "交通流量统计",
             "event": {
@@ -415,10 +415,9 @@ class IngestPushTests(unittest.TestCase):
             },
         }
         flow = traffic_flow(payload)
+        self.assertEqual(list(flow), ["eventTime", "lane1", "lane9"])
         self.assertEqual([item["vehicles"] for item in flow["lane1"]], [1, 2])
-        self.assertEqual(flow["lane2"], [])
-        self.assertEqual(flow["lane3"], [])
-        self.assertEqual(flow["lane4"], [])
+        self.assertEqual([item["vehicles"] for item in flow["lane9"]], [3])
         self.assertEqual(traffic_flow({"eventName": "超速", "event": {}}), None)
 
     def test_payload_limit_is_10_mib(self):

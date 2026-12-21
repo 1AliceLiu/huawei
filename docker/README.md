@@ -85,7 +85,7 @@ dahua-radar/
 - 全息帧按顶层 `eventTime`（设备采集时间）选择日期/小时目录，缺失或非法时回退 `receivedAt`；保留原信封、`objects`、`stats` 等全部字段，不附带图片。
 - 2026-12-17 08:51 之前已混入 `raw-events-*.jsonl` 的历史全息帧保留原文件不自动迁移；之后新帧只写 `holo-events-*.jsonl`。
 - 每条 JSONL 记录移除 `imageBase64`，增加 `imageFile`（相对 `dahua-radar/` 的图片路径，无图为空）、`sha256`、`received_at`、`remote_addr`、`idempotency_key`，其余字段按原消息保留。
-- `eventName="交通流量统计"` 的事件额外写入顶层 `trafficFlow`（`eventTime` + `lane1`～`lane4` 四个列表，从 `event.flowStates` 提取 14 个精简字段），见 V4 文档 4.5.1。
+- `eventName="交通流量统计"` 的事件额外写入顶层 `trafficFlow`（`eventTime` + 源数据实际出现的 `laneN` 列表，车道数量按源数据动态生成，从 `event.flowStates` 提取 14 个精简字段），见 V4 文档 4.5.1。
 - 小时文件和图片日期目录优先取 `event.eventTime`（全息帧取顶层 `eventTime`），缺失或非法时用 `receivedAt`，都无效时用服务器 UTC 时间；时间戳兼容 `YYYY-MM-DD` 和 `YYYY/MM/DD`。晚到事件直接追加到对应过去小时文件。
 - 10 MiB 请求体上限约对应 7.5 MB 的 JPEG 图片（Base64 会膨胀约 4/3）。
 - 同一消息 sha256 重试返回 200 `duplicate=true` 且不重复写入；`imageBase64` 解码失败或类型异常仍接收，保留原 `imageBase64` 并写 `imageError`（`invalid_base64` / `invalid_image_type`）。
@@ -104,7 +104,7 @@ Authorization: Bearer <现有访问凭证>
 
 - `hour=YYYY-MM-DD-HH`：读取 `dahua-radar/YYYY-MM-DD/raw-events-YYYY-MM-DD-HH.jsonl`；省略时若提供 `event_time` 则由其推导小时文件。
 - `start` / `end`：成对提供带时区的 ISO 8601，按 `[start,end)` 跨小时查询并按事件时间排序；不能与 `hour`/`event_time` 混用。
-- `lane=1|2|3|4`：可选，只返回指定车道；省略返回 `lane1`～`lane4`。
+- `lane=<正整数>`：可选，只返回指定车道；省略返回源数据实际出现的 `laneN` 键（不固定为 1～4）。
 - `event_time=YYYY-MM-DD HH:MM:SS`：可选，按事件时间精确过滤，兼容 `/` 与 `-`。
 
 响应示例：
@@ -132,21 +132,24 @@ Authorization: Bearer <现有访问凭证>
 }
 ```
 
-每个车道元素固定只返回 9 个字段：`vehicles`、`averageSpeed`、`averageLength`、`timeOccupyRatio`、`spaceOccupyRatio`、`spaceHeadway`、`timeHeadway`、`density`、`jamStateName`。查询按行流式读取小时 JSONL；小时文件不存在返回 `count=0`。按时间段查询时响应为 `{"start","end","lane","count","events":[...]}`，单小时查询仍返回 `hour`/`event_time` 结构。
+每个车道元素固定只返回 9 个字段：`vehicles`、`averageSpeed`、`averageLength`、`timeOccupyRatio`、`spaceOccupyRatio`、`spaceHeadway`、`timeHeadway`、`density`、`jamStateName`；`trafficFlow` 中的 `laneN` 数量按源数据动态提供，不补齐缺失车道。查询按行流式读取小时 JSONL；小时文件不存在返回 `count=0`。按时间段查询时响应为 `{"start","end","lane","count","events":[...]}`，单小时查询仍返回 `hour`/`event_time` 结构。
 
-### 车辆超速/缓行/交通事故查询
+### 车辆超速/交通事故事件查询
 
 ```text
+GET https://supervisor-cx5200-v5.tailb2db87.ts.net:10000/api/traffic/events
 GET https://supervisor-cx5200-v5.tailb2db87.ts.net:10000/api/traffic/radar-events
 Authorization: Bearer <现有访问凭证>
 ```
 
-查询参数（最多一个值，未知参数返回 400）：
+`/api/traffic/events` 默认返回超速、交通事故事件（不返回车辆缓行），并给出当前统计窗口的 `overspeed`、`accident` 累计数量；不带时间参数为全部已归档小时，支持成对 `start`/`end` 返回指定时间段累计数值，也支持 `hour`、`event_time`、`event_type`（仅 `overspeed`/`accident`，`slow` 返回 400）。传 `after`/`limit`/`camera_id` 时保留原逐车过线分页兼容模式。
+
+`/api/traffic/radar-events` 查询参数（最多一个值，未知参数返回 400）：
 
 - `hour=YYYY-MM-DD-HH`：读取 `dahua-radar/YYYY-MM-DD/raw-events-YYYY-MM-DD-HH.jsonl`；省略时若提供 `event_time` 则由其推导。
 - `start` / `end`：成对提供带时区的 ISO 8601，按 `[start,end)` 跨小时查询并按事件时间排序；不能与 `hour`/`event_time` 混用。
-- `event_type`：可选，`overspeed`（超速）、`slow`（车辆缓行）、`accident`（交通事故）；也接受 `trafficOverspeed`、`trafficSmallDisplacement`、`trafficAccident`、`0x106`、`0x40c`、`0x16` 或中文名；省略返回三类全部。
-- `event_time=YYYY-MM-DD HH:MM:SS`：可选精确过滤，兼容 `/` 与 `-`。
+- `event_type`：可选，`overspeed`（超速）、`accident`（交通事故）；也接受 `trafficOverspeed`、`trafficAccident`、`0x106`、`0x16` 或中文名；省略返回两类全部，车辆缓行 `slow` 已取消并返回 400。
+- `event_time=YYYY-MM-DD HH:MM:SS`：可选精确过滤，兼容 `/` 与 `-`。响应包含当前窗口的 `overspeed`、`accident` 累计数量。
 
 每条事件只返回 `eventName`、`eventTypeString`、`event` 对象和 `imageUrl`；`event` 固定包含 27 个字段：
 
@@ -157,7 +160,7 @@ centerX, centerY, bboxSource, speed, drivingDirection, gpsLongitude, gpsLatitude
 gpsAltitude, gpsSpeed, gpsBearing, lane, illegalPlace, eventTime, receiveTime
 ```
 
-响应结构为 `{"hour","event_type","event_time","count","events":[...]}`；小时文件不存在返回 `count=0`。按时间段查询时响应为 `{"start","end","event_type","count","events":[...]}`。
+响应结构为 `{"hour","event_type","event_time","count","overspeed","accident","events":[...]}`；小时文件不存在返回 `count=0`。按时间段查询时响应为 `{"start","end","event_type","count","overspeed","accident","events":[...]}`。
 
 事件带图片时 `imageUrl` 为相对路径，例如 `/api/traffic/radar-events/image?hour=2026-12-16-16&sha256=<消息sha256>`；无图为空字符串。请求该地址（同一 Bearer token）返回已画红色检测框的 JPEG：
 
@@ -181,7 +184,7 @@ Authorization: Bearer <现有访问凭证>
   `objectId`、`speed`、`objectType`、`subObject`、`lane`、`roadwayNumber`、`sensorType`、`fusionId`、`radarId`、`drivingDirections`、`plateNumber`、`plateColor`、`carColor`、`longitude`、`latitude`、`carType`、`virtualCoilDirection`、`distanceToStop`、`carX`、`carY`、`carAngle`、`objectInVideoLane`、`direction`、`speedX`、`speedY`、`headingAngle`、`bbox`（`left/top/right/bottom`）。
 - 不返回 `stats` 等其他顶层字段；全息流约 300ms/帧、单小时数据量很大且未分页，建议按秒或短时间段查询。
 
-`/api/traffic/lane-flow`、`/api/traffic/radar-events` 和 `/api/traffic/holo-objects` 均与 `cameras/events/counts` 一起由 worker 现有 API 进程提供，worker 只读挂载 `dahua-radar/`；ingest 只负责 `/api/traffic/ingest` 接收、落盘和图片打包。
+`/api/traffic/lane-flow`、`/api/traffic/radar-events` 和 `/api/traffic/holo-objects` 均与 `cameras/events/counts` 一起由 worker 现有 API 进程提供，worker 只读挂载 `dahua-radar/`；ingest 只负责 `/api/traffic/ingest` 接收、落盘和图片打包。`/api/traffic/counts` 支持 `camera_name=radar1`（lane-flow `deviceId=2653`）返回每车道 `averageSpeed`、`averageLength`、`spaceOccupyRatio`、`jamStateName` 的小时统计 `laneFlow`，支持 `start`/`end` 时间段，并按最近结束的 15 分钟窗口随计数 webhook 推送。
 
 ### 图片自动打包
 

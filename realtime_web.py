@@ -691,7 +691,8 @@ def main():
         print(f"[vc] WARNING missing capacity mapping for camera_name: {', '.join(missing_capacity)}", flush=True)
     publisher = (CountsPublisher(event_store, [(camera_key(u, crop), CAMERA_NAMES.get(str(u), cam_name(str(u)))) for u in urls],
                                  args.counts_webhook_url, STOP, os.environ.get("COUNTS_WEBHOOK_TOKEN", ""),
-                                 pcu_calculator=pcu_calculator)
+                                 pcu_calculator=pcu_calculator,
+                                 dahua_folder=Path(os.environ.get("DAHUA_RADAR_DIR", "/dahua-radar")))
                  if args.counts_webhook_url else None)
     for u in urls:
         reader = (AVStreamReader(u, hwaccel=hwaccel, sample_fps=args.sample_fps)

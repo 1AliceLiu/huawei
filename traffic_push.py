@@ -1,13 +1,17 @@
 """Publish cumulative count snapshots without blocking camera inference."""
+from datetime import datetime, timezone
 import hashlib
 from http.client import HTTPException
 import json
+import os
+from pathlib import Path
 import sqlite3
 import threading
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
+import dahua_radar
 from pcu import latest_interval_bounds
 
 
@@ -17,7 +21,8 @@ class NoRedirect(HTTPRedirectHandler):
 
 
 class CountsPublisher(threading.Thread):
-    def __init__(self, store, cameras, url, stop, token="", pcu_calculator=None, latest_bounds=None):
+    def __init__(self, store, cameras, url, stop, token="", pcu_calculator=None, latest_bounds=None,
+                 dahua_folder=None):
         super().__init__(name="counts-publisher", daemon=True)
         parsed = urlsplit(url)
         if (parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username
@@ -29,6 +34,10 @@ class CountsPublisher(threading.Thread):
         self.store, self.cameras, self.url, self.stop, self.token = store, cameras, url, stop, token
         self.pcu_calculator = pcu_calculator
         self.latest_bounds = latest_bounds or latest_interval_bounds
+        self.dahua_folder = (Path(dahua_folder) if dahua_folder is not None
+                             else Path(os.environ.get("DAHUA_RADAR_DIR", "/dahua-radar")))
+        self._lane_cache_key = None
+        self._lane_cache = {}
         self.destination = hashlib.sha256(url.encode()).hexdigest()
         self.client = build_opener(ProxyHandler({}), NoRedirect())
 
@@ -52,9 +61,30 @@ class CountsPublisher(threading.Thread):
             camera["pcu/h"] = metrics["pcu/h"]
             camera["v/c"] = metrics["v/c"]
 
-    def publish_once(self):
-        snapshot = self.store.counts(self.cameras)
+    def _lane_flow(self, now):
+        stamp = now or datetime.now(timezone.utc)
+        if isinstance(stamp, str):
+            stamp = dahua_radar.parse_range_bound(stamp)
+            if stamp is None:
+                raise ValueError("invalid timestamp")
+        if stamp.tzinfo is None:
+            stamp = stamp.replace(tzinfo=timezone.utc)
+        key = int(stamp.timestamp()) // 900
+        if self._lane_cache_key != key:
+            self._lane_cache_key = key
+            self._lane_cache = dahua_radar.lane_flow_summaries(self.dahua_folder, now=stamp)
+        return self._lane_cache
+
+    def publish_once(self, now=None):
+        summaries = self._lane_flow(now)
+        if summaries:
+            cameras, mapping = dahua_radar.merge_lane_flow_cameras(self.cameras, summaries)
+        else:
+            cameras, mapping = self.cameras, {}
+        snapshot = self.store.counts(cameras)
         self._add_latest_metrics(snapshot)
+        if summaries:
+            dahua_radar.attach_lane_flow(snapshot.get("cameras", []), summaries, mapping)
         body = json.dumps(snapshot, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
         digest = hashlib.sha256(body).hexdigest()
         if self.store.counts_push_digest(self.destination) == digest:

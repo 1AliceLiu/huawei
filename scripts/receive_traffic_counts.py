@@ -44,7 +44,7 @@ def core_snapshot(value):
     """Snapshot without the 15-minute metrics that can change at the same revision."""
     copy = json.loads(json.dumps(value))
     for camera in copy.get("cameras", []):
-        for key in ("veh/h", "pcu/h", "v/c"):
+        for key in ("veh/h", "pcu/h", "v/c", "laneFlow"):
             camera.pop(key, None)
     return copy
 

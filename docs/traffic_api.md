@@ -15,7 +15,7 @@ GET /api/traffic/events?start=2026-12-01T09:00:00%2B08:00&end=2026-12-01T13:00:0
 Authorization: Bearer <原token>
 ```
 
-第一例表示北京时间12月1日、2日两天，结束日期为12月3日零时。两个接口都支持原 `camera_id` 筛选；先从 `/api/traffic/cameras` 获取该ID，`camera_name`（例如245）不是ID。
+第一例表示北京时间12月1日、2日两天，结束日期为12月3日零时。`counts` 支持 `camera_id`、`camera_name` 筛选（例如 `T2751`、`radar1`）。`events` 默认返回超速、交通事故事件及累计数量（见下方），只有传 `after`/`limit`/`camera_id` 时才进入逐车过线分页兼容模式（此时按 `camera_id` 筛选）。
 
 `counts` 返回当前配置中每个cam在窗口内的累计车辆数 `total`，以及各类别数量 `counts`；无数据cam仍返回0。范围统计查询完整 `events` 表，不受累计统计切点限制，不读 `vehicle_counts` 汇总表。响应增加：
 
@@ -43,9 +43,43 @@ Authorization: Bearer <原token>
 
 `intervals` 支持 `Nmin`、`Nm`、`Nh` 或裸分钟数（1 分钟–24 小时，默认 15 分钟），`interval` 是等价别名。可单独使用，也可与 `start`/`end` 一起使用。不带时间范围时返回最后一个完整间隔的 `veh/h`、`pcu/h`、`v/c`，`intervals[]` 只含这 1 个桶；带时间范围时在指定时间段内按该间隔分桶。camera 顶层的 `veh/h`、`pcu/h`、`v/c` 仍是最后一个完整间隔的值。15 分钟一整天 96 个桶，30 分钟 48 个，1 小时 24 个；空桶也会返回 0。每个桶包含 `start`、`end`、`duration_s`、`partial`、`total`、`pcu`、`veh/h`、`pcu/h`、`v/c`。`veh/h` / `pcu/h` 按桶的实际 `duration_s` 归一化，首尾不完整桶不会被硬乘。
 
+`counts` 的 `camera_name=radar1` 可查询大华 `lane-flow` 来源 cam（`deviceId=2653` 映射为 `radar1`），匹配到的 camera 对象增加 `laneFlow`：
+
+```json
+{
+  "camera_name": "radar1",
+  "laneFlow": {
+    "device_id": "2653",
+    "hours": [{
+      "hour": "2026-12-16-15",
+      "start": "2026-12-16T15:00:00+08:00",
+      "end": "2026-12-16T16:00:00+08:00",
+      "lanes": {
+        "lane1": {"averageSpeed": 55.0, "averageLength": 9.0,
+                  "spaceOccupyRatio": 15.0, "jamStateName": "通畅"},
+        "lane2": {"averageSpeed": 0.0, "averageLength": 0.0,
+                  "spaceOccupyRatio": 0.0, "jamStateName": "未知"},
+        "lane3": {"averageSpeed": 0.0, "averageLength": 0.0,
+                  "spaceOccupyRatio": 0.0, "jamStateName": "未知"},
+        "lane4": {"averageSpeed": 0.0, "averageLength": 0.0,
+                  "spaceOccupyRatio": 0.0, "jamStateName": "未知"}
+      }
+    }]
+  }
+}
+```
+
+- `lanes` 的键按源数据实际出现的 `laneN` 动态提供（不固定为 `lane1`～`lane4`，不补齐缺失车道）。
+- 不带 `start`/`end` 时返回当前香港小时统计，窗口截至最近一个已结束的 15 分钟整点（如 16:20 返回 16:00–16:15），每 15 分钟更新一次。
+- 带 `start`/`end` 时按 `[start,end)` 内每小时分桶，返回覆盖的每个小时（含空小时），`start`/`end` 为与查询范围或整点小时的实际重叠窗口。
+- 每车道小时口径：`averageSpeed` 按 `vehicles` 加权平均；`averageLength` 为小时总车长 / 总车辆数（设备 `averageLength` 实际为单车长累计值）；`spaceOccupyRatio` 为样本算术平均；`jamStateName` 取出现次数最多状态，平局按 `拥堵` > `未知` > `通畅`。
+- webhook 推送同样携带 `laneFlow`，按 15 分钟窗口刷新；同一 `revision` 下只更新 `laneFlow`/15 分钟指标时接收方应覆盖，不拒绝。
+
 其他已有cam字段继续保留。`revision` 是返回cam在该窗口内的最大事件ID，无匹配事件为0；范围响应不带累计 `baseline`。`window` 回显客户端带时区的边界，`generated_at` 使用UTC。
 
-`events` 返回每辆车的一条已记录过线事件，保留原事件字段和UTC `crossed_at`，并增加同样的 `scope/window/generated_at`。`after` 为上一页的 `next_after`，`limit` 为1–1000；按 `event_id` 升序分页，`has_more` 指示是否还有结果。后续页必须保持相同时间窗口和摄像头条件。无结果返回空数组、原after和has_more=false；重试同一请求不会改写数据。实时事件仍在增长，分开的统计与明细请求不承诺跨请求固定快照。
+`GET /api/traffic/events` 默认只读取大华透传的超速（`trafficOverspeed`）和交通事故（`trafficAccident`）事件，车辆缓行不再上报/返回。不带时间参数时统计全部已归档小时；支持 `start`/`end` 时间段、`hour`、`event_time`、`event_type`（`overspeed`/`accident`，`slow` 返回 400）。响应包含 `scope`、`event_type`、`count`、`overspeed`、`accident` 和 `events`；范围查询还包含 `start`、`end`、`window`、`generated_at`，其中 `overspeed`/`accident` 为当前窗口内两类事件的累计数量，`count` 为按 `event_type` 筛选后的 `events` 条数。事件结构同 `/api/traffic/radar-events`。
+
+传 `after`/`limit`/`camera_id` 时为原逐车过线分页兼容模式：返回每辆车的一条已记录过线事件，保留原事件字段和UTC `crossed_at`，并增加同样的 `scope/window/generated_at`。`after` 为上一页的 `next_after`，`limit` 为1–1000；按 `event_id` 升序分页，`has_more` 指示是否还有结果。后续页必须保持相同时间窗口和摄像头条件。无结果返回空数组、原after和has_more=false；重试同一请求不会改写数据。实时事件仍在增长，分开的统计与明细请求不承诺跨请求固定快照。
 
 缺少任一边界、未带时区、空值、非法日期、start不早于end、重复/未知参数均返回400。输入小数秒最多6位，超出返回400，避免解析器静默截断。事件以毫秒记录；更细的输入边界按相同 `[start,end)` 语义匹配已有毫秒事件。
 
@@ -143,7 +177,7 @@ ROI 应沿可见路面绘制，覆盖车辆到达终点线之前的一段路程�
 - 同一 `revision` 可能因 15 分钟指标更新而重新推送；若核心计数未变，接收方应接受并覆盖 `veh/h`、`pcu/h`、`v/c`，不要仅因 `revision` 相同就拒绝。
 - `Idempotency-Key: counts:<请求体 SHA256>` 在同一快照重试时保持一致；接收方应拒绝同一 key 对应不同内容，并忽略旧 revision，防止延迟请求回写旧数量。
 - 接收方只有在可靠保存后才返回 2xx。发送端收到 2xx 后持久保存已确认摘要，重启后不会重复发送已确认且未变化的快照。
-- 非 2xx、超时或连接失败自动重试，退避最多 30 秒。恢复后发送**最新完整累计值**，可能合并中间多次变化；需要逐车历史的接收方继续消费 `/api/traffic/events`。
+- 非 2xx、超时或连接失败自动重试，退避最多 30 秒。恢复后发送**最新完整累计值**，可能合并中间多次变化；需要逐车历史时可按 `after`/`limit` 分页消费 `/api/traffic/events` 兼容模式。
 - HTTP 重定向不跟随；请求超时后接收方可能已经保存，所以不能承诺网络层恰好一次投递。
 
 本机验证接收脚本：`python scripts/receive_traffic_counts.py --folder output/counts_receiver`，仅监听 `127.0.0.1:18106/api/traffic/counts`。`latest.json` 保存最新快照，`received.jsonl` 保留请求及回执记录；该脚本用于验证，正式交付应配置对方实际接口。
@@ -173,7 +207,7 @@ GET http://127.0.0.1:8000/api/traffic/cameras
 | frame_size_mismatch | 当前画面宽高比与标定不匹配 |
 | calibration_error | 标定文件读取失败或数据无效 |
 
-### 增量读取车辆事件
+### 增量读取车辆过线事件（兼容模式）
 
 ```http
 GET http://127.0.0.1:8000/api/traffic/events?after=0&limit=100

@@ -3,9 +3,11 @@ import base64
 import binascii
 from datetime import datetime, timedelta, timezone
 import json
+import math
 import os
 from pathlib import Path
 import re
+import threading
 from urllib.parse import urlencode
 
 _TIMESTAMP = re.compile(r"^(\d{4})[-/](\d{1,2})[-/](\d{1,2})[ T](\d{1,2}):(\d{2})(?::(\d{2}))?")
@@ -97,20 +99,30 @@ HOLO_OBJECT_FIELDS = (
 HOLO_BBOX_FIELDS = ("left", "top", "right", "bottom")
 RADAR_EVENT_TYPE_ALIASES = {
     "overspeed": "trafficOverspeed",
-    "slow": "trafficSmallDisplacement",
     "accident": "trafficAccident",
     "trafficOverspeed": "trafficOverspeed",
-    "trafficSmallDisplacement": "trafficSmallDisplacement",
     "trafficAccident": "trafficAccident",
     "0x106": "trafficOverspeed",
-    "0x40c": "trafficSmallDisplacement",
     "0x16": "trafficAccident",
     "超速": "trafficOverspeed",
-    "车辆缓行": "trafficSmallDisplacement",
     "交通事故": "trafficAccident",
 }
 RADAR_EVENT_TYPE_SET = set(RADAR_EVENT_TYPE_ALIASES.values())
 TZ_LOCAL = timezone(timedelta(hours=8))
+LANE_FLOW_CAMERA_NAMES = {"2653": "radar1"}
+_JAM_PRIORITY = {"通畅": 0, "未知": 1, "拥堵": 2}
+
+
+def lane_flow_lane_number(key):
+    if not isinstance(key, str):
+        return None
+    match = re.fullmatch(r"lane([1-9]\d*)", key)
+    return int(match.group(1)) if match else None
+
+
+def lane_flow_keys(flow):
+    return sorted((key for key in flow if lane_flow_lane_number(key) is not None),
+                  key=lane_flow_lane_number)
 
 
 def raw_events_path(root, hour):
@@ -126,7 +138,7 @@ def is_holo(payload):
 
 
 def traffic_flow(payload):
-    """Group 交通流量统计 flowStates into four lane lists for the API push."""
+    """Group 交通流量统计 flowStates by the lane numbers present in the source."""
     if not isinstance(payload, dict):
         return None
     event = payload.get("event") if isinstance(payload.get("event"), dict) else {}
@@ -135,16 +147,17 @@ def traffic_flow(payload):
     states = event.get("flowStates")
     if not isinstance(states, list):
         return None
-    result = {"eventTime": event.get("eventTime", "")}
-    result.update({f"lane{lane}": [] for lane in range(1, 5)})
+    grouped = {}
     for state in states:
         if not isinstance(state, dict):
             continue
         lane = state.get("lane")
-        if type(lane) is not int or lane not in (1, 2, 3, 4):
+        if type(lane) is not int or lane <= 0:
             continue
-        result[f"lane{lane}"].append({field: state.get(field, default)
-                                      for field, default in LANE_FLOW_FIELDS})
+        grouped.setdefault(lane, []).append({field: state.get(field, default)
+                                             for field, default in LANE_FLOW_FIELDS})
+    result = {"eventTime": event.get("eventTime", "")}
+    result.update((f"lane{lane}", grouped[lane]) for lane in sorted(grouped))
     return result
 
 
@@ -207,7 +220,12 @@ def parse_range_bound(value):
     return parsed
 
 
-def _query_plan(hour, event_time, start, end):
+def _query_plan(hour, event_time, start, end, all_time=False):
+    if all_time:
+        if any(value is not None for value in (hour, event_time, start, end)):
+            raise ValueError("invalid range")
+        return {"range": False, "all_time": True, "start": None, "end": None,
+                "hours": None, "target": None}
     if start is not None or end is not None:
         if start is None or end is None or hour is not None or event_time is not None:
             raise ValueError("invalid range")
@@ -237,13 +255,16 @@ def _query_plan(hour, event_time, start, end):
         target = parse_timestamp(event_time)
         if target is None:
             raise ValueError("invalid event_time")
-    return {"range": False, "start": None, "end": None, "hours": [hour], "target": target}
+    return {"range": False, "all_time": False, "start": None, "end": None,
+            "hours": [hour], "target": target}
 
 
 def _event_matches_time(value, plan):
     parsed = parse_timestamp(value)
     if parsed is None:
         return False
+    if plan.get("all_time"):
+        return True
     if plan["range"]:
         aware = parsed.replace(tzinfo=TZ_LOCAL)
         return plan["start"] <= aware < plan["end"]
@@ -256,50 +277,113 @@ def _time_sort_key(value):
     return parse_timestamp(value) or datetime.min
 
 
-def query_radar_events(root, hour=None, event_type=None, event_time=None, start=None, end=None):
-    plan = _query_plan(hour, event_time, start, end)
-    resolved_type = resolve_event_type(event_type)
+def radar_hour_keys(root):
+    root = Path(root)
+    if not root.is_dir():
+        return []
+    keys = set()
+    for path in root.glob("*/*.jsonl"):
+        if not path.is_file():
+            continue
+        name = path.name
+        if not (name.startswith("raw-events-") and name.endswith(".jsonl")):
+            continue
+        hour_key = name[len("raw-events-"):-len(".jsonl")]
+        if (re.fullmatch(r"\d{4}-\d{2}-\d{2}-\d{2}", hour_key)
+                and path.parent.name == hour_key[:10]):
+            keys.add(hour_key)
+    return sorted(keys)
+
+
+_RADAR_FILE_CACHE = {}
+_RADAR_FILE_CACHE_LOCK = threading.Lock()
+
+
+def _load_radar_file_events(path):
+    try:
+        stat = path.stat()
+    except OSError:
+        return []
+    signature = (stat.st_mtime_ns, stat.st_size)
+    key = str(path)
+    with _RADAR_FILE_CACHE_LOCK:
+        cached = _RADAR_FILE_CACHE.get(key)
+        if cached is not None and cached[0] == signature:
+            return cached[1]
+    records = []
+    with path.open(encoding="utf-8") as file:
+        for line in file:
+            if "trafficOverspeed" not in line and "trafficAccident" not in line:
+                continue
+            if not line.strip():
+                continue
+            try:
+                payload = json.loads(line)
+            except ValueError:
+                continue
+            event_type_string = payload.get("eventTypeString")
+            if event_type_string not in RADAR_EVENT_TYPE_SET:
+                continue
+            event = payload.get("event")
+            if not isinstance(event, dict):
+                continue
+            records.append((
+                event_type_string,
+                payload.get("eventName", ""),
+                {field: event.get(field, default) for field, default in RADAR_EVENT_FIELDS},
+                payload.get("sha256"),
+                payload.get("imageFile"),
+            ))
+    with _RADAR_FILE_CACHE_LOCK:
+        _RADAR_FILE_CACHE[key] = (signature, records)
+    return records
+
+
+def _scan_radar_events(root, plan, resolved_type):
     results = []
-    for hour_key in plan["hours"]:
+    totals = {"overspeed": 0, "accident": 0}
+    hours = radar_hour_keys(root) if plan.get("all_time") else plan["hours"]
+    for hour_key in hours:
         path = raw_events_path(root, hour_key)
         if not path.is_file():
             continue
-        with path.open(encoding="utf-8") as file:
-            for line in file:
-                if not line.strip():
-                    continue
-                try:
-                    payload = json.loads(line)
-                except ValueError:
-                    continue
-                event_type_string = payload.get("eventTypeString")
-                if event_type_string not in RADAR_EVENT_TYPE_SET:
-                    continue
-                if resolved_type is not None and event_type_string != resolved_type:
-                    continue
-                event = payload.get("event")
-                if not isinstance(event, dict):
-                    continue
-                if not _event_matches_time(event.get("eventTime"), plan):
-                    continue
-                image_url = ""
-                if payload.get("sha256") and payload.get("imageFile"):
-                    image_url = "/api/traffic/radar-events/image?" + urlencode(
-                        {"hour": hour_key, "sha256": payload["sha256"]})
-                results.append({
-                    "eventName": payload.get("eventName", ""),
-                    "eventTypeString": event_type_string,
-                    "event": {field: event.get(field, default) for field, default in RADAR_EVENT_FIELDS},
-                    "imageUrl": image_url,
-                })
-    if plan["range"]:
+        for (event_type_string, event_name, event, sha256, image_file) in _load_radar_file_events(path):
+            if not _event_matches_time(event.get("eventTime"), plan):
+                continue
+            totals["overspeed" if event_type_string == "trafficOverspeed" else "accident"] += 1
+            if resolved_type is not None and event_type_string != resolved_type:
+                continue
+            image_url = ""
+            if sha256 and image_file:
+                image_url = "/api/traffic/radar-events/image?" + urlencode(
+                    {"hour": hour_key, "sha256": sha256})
+            results.append({
+                "eventName": event_name,
+                "eventTypeString": event_type_string,
+                "event": event,
+                "imageUrl": image_url,
+            })
+    if plan["range"] or plan.get("all_time"):
         results.sort(key=lambda item: _time_sort_key(item["event"].get("eventTime")))
-    return results
+    return results, totals
+
+
+def query_radar_events_with_counts(root, hour=None, event_type=None, event_time=None,
+                                   start=None, end=None, all_time=False):
+    plan = _query_plan(hour, event_time, start, end, all_time=all_time)
+    resolved_type = resolve_event_type(event_type)
+    return _scan_radar_events(root, plan, resolved_type)
+
+
+def query_radar_events(root, hour=None, event_type=None, event_time=None, start=None, end=None):
+    events, _ = query_radar_events_with_counts(
+        root, hour=hour, event_type=event_type, event_time=event_time, start=start, end=end)
+    return events
 
 
 def query_lane_flow(root, hour=None, lane=None, event_time=None, start=None, end=None):
     plan = _query_plan(hour, event_time, start, end)
-    if lane is not None and lane not in (1, 2, 3, 4):
+    if lane is not None and (type(lane) is not int or lane <= 0):
         raise ValueError("invalid lane")
     results = []
     for hour_key in plan["hours"]:
@@ -314,16 +398,22 @@ def query_lane_flow(root, hour=None, lane=None, event_time=None, start=None, end
                     payload = json.loads(line)
                 except ValueError:
                     continue
-                flow = payload.get("trafficFlow")
+                flow = traffic_flow(payload)
                 if not isinstance(flow, dict):
-                    flow = traffic_flow(payload)
+                    flow = payload.get("trafficFlow")
                 if not isinstance(flow, dict):
                     continue
                 event = payload.get("event") if isinstance(payload.get("event"), dict) else {}
                 flow_time = flow.get("eventTime") or event.get("eventTime")
                 if not _event_matches_time(flow_time, plan):
                     continue
-                keys = [f"lane{lane}"] if lane is not None else [f"lane{i}" for i in range(1, 5)]
+                if lane is not None:
+                    key = f"lane{lane}"
+                    if key not in flow:
+                        continue
+                    keys = [key]
+                else:
+                    keys = lane_flow_keys(flow)
                 lanes = {}
                 for key in keys:
                     items = flow.get(key, [])
@@ -342,6 +432,194 @@ def query_lane_flow(root, hour=None, lane=None, event_time=None, start=None, end
     if plan["range"]:
         results.sort(key=lambda item: _time_sort_key(item.get("eventTime")))
     return results
+
+
+def lane_flow_camera_name(device_id):
+    return LANE_FLOW_CAMERA_NAMES.get(str(device_id), str(device_id))
+
+
+def lane_flow_device_for_camera_name(camera_name):
+    for device_id, name in LANE_FLOW_CAMERA_NAMES.items():
+        if name == camera_name:
+            return device_id
+    return None
+
+
+def _aware_local(value):
+    if isinstance(value, datetime):
+        if value.tzinfo is None:
+            raise ValueError("invalid range")
+        return value.astimezone(TZ_LOCAL)
+    parsed = parse_range_bound(value)
+    if parsed is None:
+        raise ValueError("invalid range")
+    return parsed.astimezone(TZ_LOCAL)
+
+
+def _lane_flow_windows(start=None, end=None, now=None, align_seconds=900):
+    if start is not None or end is not None:
+        if start is None or end is None:
+            raise ValueError("invalid range")
+        start_local, end_local = _aware_local(start), _aware_local(end)
+        if start_local >= end_local:
+            raise ValueError("invalid range")
+        windows = []
+        cursor = start_local.replace(minute=0, second=0, microsecond=0)
+        while cursor < end_local:
+            clock_end = cursor + timedelta(hours=1)
+            window_start, window_end = max(start_local, cursor), min(end_local, clock_end)
+            if window_start < window_end:
+                windows.append({"hour": cursor.strftime("%Y-%m-%d-%H"),
+                                "start": window_start, "end": window_end})
+            cursor = clock_end
+        return windows
+    stamp = now or datetime.now(timezone.utc)
+    if isinstance(stamp, str):
+        stamp = _aware_local(stamp).astimezone(timezone.utc)
+    elif stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=timezone.utc)
+    local = stamp.astimezone(TZ_LOCAL)
+    epoch = int(stamp.timestamp())
+    cutoff = datetime.fromtimestamp(epoch - epoch % align_seconds, timezone.utc).astimezone(TZ_LOCAL)
+    hour_start = local.replace(minute=0, second=0, microsecond=0)
+    return [{"hour": hour_start.strftime("%Y-%m-%d-%H"), "start": hour_start,
+             "end": max(hour_start, min(cutoff, hour_start + timedelta(hours=1)))}]
+
+
+def _lane_flow_number(item, key):
+    value = item.get(key, 0)
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+        return float(value)
+    return 0.0
+
+
+def _lane_flow_summary(items):
+    samples = len(items)
+    vehicles = weighted_speed = length_sum = space_sum = 0.0
+    jam_counts = {}
+    for item in items:
+        count = _lane_flow_number(item, "vehicles")
+        vehicles += count
+        weighted_speed += _lane_flow_number(item, "averageSpeed") * count
+        length_sum += _lane_flow_number(item, "averageLength")
+        space_sum += _lane_flow_number(item, "spaceOccupyRatio")
+        name = item.get("jamStateName")
+        if isinstance(name, str) and name:
+            jam_counts[name] = jam_counts.get(name, 0) + 1
+    # averageLength from the device is a vehicle-length total for the sample,
+    # so the hourly mean length per vehicle is total length / total vehicles.
+    average_speed = weighted_speed / vehicles if vehicles else 0.0
+    average_length = length_sum / vehicles if vehicles else 0.0
+    space_ratio = space_sum / samples if samples else 0.0
+    jam_state = (max(jam_counts, key=lambda name: (jam_counts[name], _JAM_PRIORITY.get(name, 1)))
+                 if jam_counts else "未知")
+    return {"averageSpeed": round(average_speed, 3),
+            "averageLength": round(average_length, 3),
+            "spaceOccupyRatio": round(space_ratio, 3),
+            "jamStateName": jam_state}
+
+
+def lane_flow_summaries(root, start=None, end=None, now=None, ensure_devices=()):
+    """Hourly per-lane summaries from lane-flow data, keyed by device/camera name."""
+    windows = _lane_flow_windows(start, end, now)
+    hours = {window["hour"]: window for window in windows}
+    if start is not None or end is not None:
+        events = query_lane_flow(root, start=_aware_local(start).isoformat(),
+                                 end=_aware_local(end).isoformat())
+    else:
+        window = windows[0]
+        events = (query_lane_flow(root, hour=window["hour"])
+                  if window["start"] < window["end"] else [])
+    buckets, device_lanes = {}, {}
+    for device_id in ensure_devices:
+        device_id = str(device_id)
+        buckets[device_id] = {hour_key: {} for hour_key in hours}
+        device_lanes[device_id] = {}
+    for event in events:
+        parsed = parse_timestamp(event.get("eventTime"))
+        if parsed is None:
+            continue
+        window = hours.get(parsed.strftime("%Y-%m-%d-%H"))
+        if window is None:
+            continue
+        aware = parsed.replace(tzinfo=TZ_LOCAL)
+        if not window["start"] <= aware < window["end"]:
+            continue
+        device_id = event.get("deviceId")
+        if device_id is None or str(device_id) == "":
+            continue
+        device_id = str(device_id)
+        flow = event.get("trafficFlow")
+        if not isinstance(flow, dict):
+            continue
+        device_buckets = buckets.setdefault(device_id, {hour_key: {} for hour_key in hours})
+        lanes_seen = device_lanes.setdefault(device_id, {})
+        for lane_key in lane_flow_keys(flow):
+            lanes_seen[lane_flow_lane_number(lane_key)] = lane_key
+            items = flow.get(lane_key)
+            bucket = device_buckets[window["hour"]].setdefault(lane_key, [])
+            if isinstance(items, list):
+                bucket.extend(item for item in items if isinstance(item, dict))
+    result = {}
+    for device_id in sorted(buckets):
+        lane_keys = [device_lanes[device_id][number]
+                     for number in sorted(device_lanes.get(device_id, {}))]
+        entries = []
+        for window in windows:
+            buckets_by_lane = buckets[device_id][window["hour"]]
+            entries.append({
+                "hour": window["hour"],
+                "start": window["start"].isoformat(timespec="seconds"),
+                "end": window["end"].isoformat(timespec="seconds"),
+                "lanes": {lane_key: _lane_flow_summary(buckets_by_lane.get(lane_key, []))
+                          for lane_key in lane_keys}})
+        result[device_id] = {"device_id": device_id,
+                             "camera_name": lane_flow_camera_name(device_id),
+                             "hours": entries}
+    return result
+
+
+def _name_has_device(name, device_id):
+    return bool(name and device_id and re.search(
+        rf"(?<![0-9]){re.escape(str(device_id))}(?![0-9])", str(name)))
+
+
+def merge_lane_flow_cameras(cameras, summaries):
+    """Return cameras with radar source names applied, plus device -> (id, name)."""
+    mapping = {}
+    existing_ids = {camera_id for camera_id, _ in cameras}
+    for device_id, summary in summaries.items():
+        display_name = summary["camera_name"]
+        index = next((i for i, (_, name) in enumerate(cameras) if name == display_name), None)
+        if index is None:
+            index = next((i for i, (_, name) in enumerate(cameras)
+                          if name == device_id or _name_has_device(name, device_id)), None)
+        if index is not None:
+            camera_id = cameras[index][0]
+        else:
+            camera_id = display_name if display_name not in existing_ids else f"{display_name}-{device_id}"
+            existing_ids.add(camera_id)
+        mapping[device_id] = (camera_id, display_name)
+    by_id = {camera_id: device_id for device_id, (camera_id, _) in mapping.items()}
+    merged = []
+    for camera_id, name in cameras:
+        device_id = by_id.get(camera_id)
+        merged.append((camera_id, summaries[device_id]["camera_name"] if device_id else name))
+    merged_ids = {camera_id for camera_id, _ in merged}
+    for device_id, (camera_id, display_name) in mapping.items():
+        if camera_id not in merged_ids:
+            merged.append((camera_id, display_name))
+    return merged, mapping
+
+
+def attach_lane_flow(cameras_body, summaries, mapping):
+    by_id = {camera_id: device_id for device_id, (camera_id, _) in mapping.items()}
+    for camera in cameras_body:
+        device_id = by_id.get(camera.get("camera_id"))
+        if device_id is not None:
+            camera["camera_name"] = summaries[device_id]["camera_name"]
+            camera["laneFlow"] = {"device_id": device_id,
+                                  "hours": summaries[device_id]["hours"]}
 
 
 def holo_object(item):

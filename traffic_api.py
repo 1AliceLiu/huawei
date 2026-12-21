@@ -509,7 +509,7 @@ class TrafficHandlerMixin:
         lane_raw = query.get("lane", [None])[0]
         lane = None
         if lane_raw is not None:
-            if not lane_raw.isdigit() or int(lane_raw) not in (1, 2, 3, 4):
+            if not lane_raw.isdigit() or int(lane_raw) <= 0:
                 raise ValueError("查询参数无效")
             lane = int(lane_raw)
         events = dahua_radar.query_lane_flow(
@@ -534,6 +534,7 @@ class TrafficHandlerMixin:
         if range_requested:
             if start is None or end is None or hour is not None or event_time is not None:
                 raise ValueError("查询参数无效")
+            _range_bounds(query)
         else:
             if hour is None and event_time is not None:
                 parsed_time = dahua_radar.parse_timestamp(event_time)
@@ -541,14 +542,46 @@ class TrafficHandlerMixin:
                     raise ValueError("查询参数无效")
                 hour = parsed_time.strftime("%Y-%m-%d-%H")
         event_type = dahua_radar.resolve_event_type(query.get("event_type", [None])[0])
-        events = dahua_radar.query_radar_events(
+        events, totals = dahua_radar.query_radar_events_with_counts(
             self.dahua_folder, hour=hour, event_type=event_type, event_time=event_time,
             start=start, end=end)
         if range_requested:
             return {"start": start, "end": end, "event_type": event_type,
-                    "count": len(events), "events": events}
+                    "count": len(events), **totals, "events": events}
         return {"hour": hour, "event_type": event_type, "event_time": event_time,
-                "count": len(events), "events": events}
+                "count": len(events), **totals, "events": events}
+
+    def _events_radar_get(self, query):
+        if "start" in query or "end" in query:
+            _range_bounds(query)
+        hour = query.get("hour", [None])[0]
+        event_time = query.get("event_time", [None])[0]
+        start = query.get("start", [None])[0]
+        end = query.get("end", [None])[0]
+        range_requested = start is not None or end is not None
+        if range_requested:
+            if start is None or end is None or hour is not None or event_time is not None:
+                raise ValueError("查询参数无效")
+        elif hour is None and event_time is not None:
+            parsed_time = dahua_radar.parse_timestamp(event_time)
+            if parsed_time is None:
+                raise ValueError("查询参数无效")
+            hour = parsed_time.strftime("%Y-%m-%d-%H")
+        all_time = not range_requested and hour is None
+        event_type = dahua_radar.resolve_event_type(query.get("event_type", [None])[0])
+        events, totals = dahua_radar.query_radar_events_with_counts(
+            self.dahua_folder, hour=hour, event_type=event_type, event_time=event_time,
+            start=start, end=end, all_time=all_time)
+        body = {"event_type": event_type, "count": len(events), **totals, "events": events}
+        generated_at = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+        if all_time:
+            body.update(scope="all_time", generated_at=generated_at)
+        elif range_requested:
+            body.update(scope="range", start=start, end=end,
+                        window={"start": start, "end": end}, generated_at=generated_at)
+        else:
+            body.update(scope="hour", hour=hour, event_time=event_time)
+        return body
 
     def _holo_objects_get(self, url):
         query = parse_qs(url.query, keep_blank_values=True, max_num_fields=10)
@@ -618,13 +651,39 @@ class TrafficHandlerMixin:
                 body = self._radar_events_get(url)
             elif url.path == "/api/traffic/holo-objects":
                 body = self._holo_objects_get(url)
+            elif url.path == "/api/traffic/events":
+                query = parse_qs(url.query, keep_blank_values=True, max_num_fields=7)
+                if any(len(v) != 1 for v in query.values()):
+                    raise ValueError("查询参数无效")
+                if set(query) & {"after", "limit", "camera_id"}:
+                    if set(query) - {"after", "limit", "camera_id", "start", "end"}:
+                        raise ValueError("查询参数无效")
+                    bounds = _range_bounds(query)
+                    if self.event_store is None:
+                        status, body = 503, {"error": "车辆事件服务尚未启动"}
+                    else:
+                        after = int(query.get("after", ["0"])[0])
+                        limit = int(query.get("limit", ["100"])[0])
+                        if not 0 <= after <= 9223372036854775807 or not 1 <= limit <= 1000:
+                            raise ValueError("after 必须为非负整数，limit 必须为 1 至 1000")
+                        camera_id = query.get("camera_id", [None])[0]
+                        if camera_id is not None and camera_id not in {
+                                c.camera_id for c in self.traffic_cameras}:
+                            status, body = 404, {"error": "摄像头不存在"}
+                        else:
+                            body = self.event_store.read(after, limit, camera_id, bounds)
+                else:
+                    if (set(query) - {"hour", "event_time", "start", "end", "event_type"}
+                            or any(not values[0] for values in query.values())):
+                        raise ValueError("查询参数无效")
+                    body = self._events_radar_get(query)
             elif self.event_store is None:
                 status, body = 503, {"error": "车辆事件服务尚未启动"}
             elif url.path == "/api/traffic/cameras":
                 body = {"cameras": [camera.status() for camera in self.traffic_cameras]}
             elif url.path == "/api/traffic/counts":
-                query = parse_qs(url.query, keep_blank_values=True, max_num_fields=5)
-                if (set(query) - {"camera_id", "start", "end", "interval", "intervals"}
+                query = parse_qs(url.query, keep_blank_values=True, max_num_fields=7)
+                if (set(query) - {"camera_id", "camera_name", "start", "end", "interval", "intervals"}
                         or any(len(v) != 1 for v in query.values())):
                     raise ValueError("查询参数无效")
                 requested = [query.get(key, [None])[0] for key in ("interval", "intervals")]
@@ -635,9 +694,24 @@ class TrafficHandlerMixin:
                 interval_seconds = parsed[0] if parsed else 900
                 bounds = _range_bounds(query)
                 camera_id = query.get("camera_id", [None])[0]
-                cameras = [(c.camera_id, c.name) for c in self.traffic_cameras
-                           if camera_id is None or c.camera_id == camera_id]
-                if camera_id is not None and not cameras:
+                camera_name = query.get("camera_name", [None])[0]
+                ensure_devices = []
+                if camera_name is not None:
+                    device_id = dahua_radar.lane_flow_device_for_camera_name(camera_name)
+                    if device_id is not None:
+                        ensure_devices.append(device_id)
+                summaries = dahua_radar.lane_flow_summaries(
+                    self.dahua_folder,
+                    start=bounds[0] if bounds else None,
+                    end=bounds[1] if bounds else None,
+                    ensure_devices=ensure_devices)
+                all_cameras, lane_mapping = dahua_radar.merge_lane_flow_cameras(
+                    [(c.camera_id, c.name) for c in self.traffic_cameras], summaries)
+                cameras = [
+                    (cid, name) for cid, name in all_cameras
+                    if (camera_id is None or cid == camera_id)
+                    and (camera_name is None or name == camera_name)]
+                if (camera_id is not None or camera_name is not None) and not cameras:
                     status, body = 404, {"error": "摄像头不存在"}
                 else:
                     body = self.event_store.counts(cameras, bounds)
@@ -647,20 +721,7 @@ class TrafficHandlerMixin:
                         interval_bounds = (bounds if bounds is not None else
                                            _latest_interval_bounds(None, interval_seconds=interval_seconds))
                         self._add_intervals(body, cameras, interval_bounds, interval_seconds)
-            elif url.path == "/api/traffic/events":
-                query = parse_qs(url.query, keep_blank_values=True, max_num_fields=5)
-                if set(query) - {"after", "limit", "camera_id", "start", "end"} or any(len(v) != 1 for v in query.values()):
-                    raise ValueError("查询参数无效")
-                bounds = _range_bounds(query)
-                after = int(query.get("after", ["0"])[0])
-                limit = int(query.get("limit", ["100"])[0])
-                if not 0 <= after <= 9223372036854775807 or not 1 <= limit <= 1000:
-                    raise ValueError("after 必须为非负整数，limit 必须为 1 至 1000")
-                camera_id = query.get("camera_id", [None])[0]
-                if camera_id is not None and camera_id not in {c.camera_id for c in self.traffic_cameras}:
-                    status, body = 404, {"error": "摄像头不存在"}
-                else:
-                    body = self.event_store.read(after, limit, camera_id, bounds)
+                    dahua_radar.attach_lane_flow(body.get("cameras", []), summaries, lane_mapping)
             else:
                 status, body = 404, {"error": "接口不存在"}
         except ValueError:

@@ -6,7 +6,9 @@
 
 - `GET /api/traffic/holo-objects`：按小时、按时间段查询全息 `VehicleInOut` 车辆目标流，返回 `objects` 中固定 27 个目标字段；若对象已有确认/继承的车型分类结果，`carType` 替换为分类车型名（字符串）并额外返回 `originalCarType` 原数值。
 - `GET /api/traffic/lane-flow`：按小时、按时间段、按车道查询交通流量统计（每车道 9 个字段）。
-- `GET /api/traffic/radar-events`：按小时、按时间段查询车辆超速、车辆缓行、交通事故三类事件（每事件 27 个字段）。
+- `GET /api/traffic/events`：默认返回超速、交通事故事件，并提供累计及指定时间段的事件数量（不再返回车辆缓行）；传入 `after`/`limit`/`camera_id` 时保留逐车过线分页兼容模式。
+- `GET /api/traffic/radar-events`：按小时、按时间段查询超速、交通事故事件（每事件 27 个字段；已取消车辆缓行）。
+- `GET /api/traffic/counts`：新增 `camera_name` 查询参数；`radar1`（lane-flow `deviceId=2653`）返回每车道小时统计 `laneFlow`，每 15 分钟刷新并随 webhook 推送。
 
 原有 `veh/h`、`pcu/h`、`v/c`、`intervals` 和逐车事件接口保持不变。
 
@@ -29,7 +31,7 @@ Authorization: Bearer <单独提供的访问 Token>
 | --- | --- | --- |
 | GET | `/api/traffic/cameras` | 摄像头标识、名称和运行状态 |
 | GET | `/api/traffic/counts` | 视频检测车辆总数、分类数量、流率与饱和度 |
-| GET | `/api/traffic/events` | 分页查询逐车过线明细 |
+| GET | `/api/traffic/events` | 超速、交通事故事件及累计数量（指定时间段可查范围累计） |
 | GET | `/api/traffic/lane-flow` | 查询指定小时、指定车道的交通流量统计 |
 | GET | `/api/traffic/radar-events` | 查询指定小时的超速、缓行、交通事故事件 |
 | GET | `/api/traffic/holo-objects` | 查询指定小时/时间段的雷视全息车辆目标流（仅 `objects` 固定字段） |
@@ -44,8 +46,7 @@ Authorization: Bearer <单独提供的访问 Token>
 | --- | --- | --- | --- |
 | 超速 | `GET /api/traffic/radar-events?event_type=overspeed` | `trafficOverspeed`（`0x106`） | 超速阈值 **80 km/h**；事件中 `speedUpperLimit=80` |
 | 交通事故 | `GET /api/traffic/radar-events?event_type=accident` | `trafficAccident`（`0x16`） | 设备/雷达识别到交通事故时推送 |
-| 车辆缓行 | `GET /api/traffic/radar-events?event_type=slow` | `trafficSmallDisplacement`（`0x40c`） | 车辆速度 **0–30 km/h** 的缓行事件 |
-| 车道流量 | `GET /api/traffic/lane-flow` | `trafficFlowState`（`0x119`） | 按 `lane1`～`lane4` 提供车道流量统计（每车道 9 个字段） |
+| 车道流量 | `GET /api/traffic/lane-flow` | `trafficFlowState`（`0x119`） | 按源数据实际车道 `laneN` 动态提供车道流量统计（每车道 9 个字段） |
 | 全息车辆目标流 | `GET /api/traffic/holo-objects` | `type="holo"` / `VehicleInOut` | 雷视一体机实时目标流，设备周期约 300ms/帧；仅返回 `objects` 固定 27 个字段，不含 `stats` |
 
 > 事件查询仅返回设备已触发且提供方已解析的数据；未达到上述规则、设备端规则未启用或提供方未解析的行为不会出现在对应事件查询中。车辆正常行驶若未触发超速/缓行/事故规则，只会体现在 `lane-flow` 汇总统计中，不会生成事件记录。
@@ -86,7 +87,7 @@ Authorization: Bearer <单独提供的访问 Token>
 | `hour` | `YYYY-MM-DD-HH` | 查询指定小时，例如 `2026-12-16-15` 表示 15:00–15:59 |
 | `start` / `end` | 带时区的 ISO 8601 | 成对提供，按 `[start, end)` 跨小时查询，例如 `2026-12-16T10:00:00+08:00`；不能与 `hour`/`event_time` 混用 |
 | `event_time` | `YYYY-MM-DD HH:MM:SS` 或 `YYYY/MM/DD HH:MM:SS` | 可选，按事件时间精确到秒过滤；省略 `hour` 时可由 `event_time` 自动推导小时 |
-| `event_type` | `overspeed` / `slow` / `accident` 等 | 仅 `radar-events` 使用，见第 8 节 |
+| `event_type` | `overspeed` / `accident` | 仅 `radar-events` 使用，见第 8 节 |
 
 - `start`、`end` 的时间规则与 `counts`/`events` 一致：必须带时区、`start < end`，区间为左闭右开 `[start, end)`；URL 中的 `+` 编码为 `%2B`。事件时间按北京时间（UTC+8）壁钟时间与该区间比较。
 - 按 `start`/`end` 查询时会自动读取覆盖该时段的所有小时文件，结果按事件时间升序返回；响应中使用 `start`/`end` 字段。
@@ -118,7 +119,7 @@ Authorization: Bearer <TOKEN>
 }
 ```
 
-`camera_id` 是筛选参数使用的标识，必须从本接口获取；不能直接用 `camera_name`（如 `T2751`）筛选。`status=active` 表示当前有有效标定并处理视频帧，其他状态可能表示等待视频、视频中断或标定异常；状态不证明历史窗口数据完整。
+`camera_id` 是事件接口和视频统计的稳定标识；`counts` 同时支持 `camera_name` 筛选（如 `T2751`、`radar1`），`events` 仍使用 `camera_id`。`status=active` 表示当前有有效标定并处理视频帧，其他状态可能表示等待视频、视频中断或标定异常；状态不证明历史窗口数据完整。
 
 ### 4.1 摄像头名称
 
@@ -128,8 +129,9 @@ Authorization: Bearer <TOKEN>
 | T2761、T2760、T2743、T2750、T2751、T2981 | 红绿灯进口道，2 车道 |
 | T2744、T2748 | 红绿灯进口道，3 车道 |
 | T3151、T3150、T3149、T2756 | 回环路两车道入口 |
+| radar1 | 大华雷达 lane-flow 来源（`deviceId=2653`） |
 
-`camera_name` 用于展示和对账；筛选、关联事件时仍使用 `camera_id`。
+`camera_name` 用于展示和对账，`counts` 可按 `camera_name` 筛选；`events` 仍使用 `camera_id`。
 
 ## 5. 每摄像头车辆统计
 
@@ -142,6 +144,7 @@ Authorization: Bearer <TOKEN>
 | --- | --- | --- |
 | `start` / `end` | 范围查询时成对提供 | 时间规则见第 3.1 节 |
 | `camera_id` | 否 | 不传返回全部当前配置摄像头；传入只返回指定摄像头 |
+| `camera_name` | 否 | 按摄像头名称筛选，如 `T2751`、`radar1`；不存在的名称返回 404 |
 | `interval` / `intervals` | 否 | `Nmin`、`Nm`、`Nh` 或裸分钟数，1 分钟–24 小时；默认 15 分钟；`interval` 是 `intervals` 的等价别名 |
 
 示例只展示一个摄像头、两个类别；实际返回全部类别，未出现的类别数量为 `0`：
@@ -255,51 +258,94 @@ v/c = pcu/h / 内部容量
 
 1 分钟等短间隔的 `v/c` 波动较大，判断持续拥堵应看 15 分钟或更长的连续桶。
 
-## 6. 逐车过线明细
+### 5.3 lane-flow 小时统计（`radar1`）
+
+`GET /api/traffic/counts?camera_name=radar1&start=2026-12-16T15:00:00%2B08:00&end=2026-12-16T16:00:00%2B08:00`
+
+大华 lane-flow（`trafficFlowState`，`deviceId=2653`）来源 cam 命名为 `radar1`。匹配到的 camera 对象增加 `laneFlow`，按小时给出源数据实际出现的每条车道 `laneN` 的统计（车道数量不固定为 4，不补齐缺失车道；示例假设源数据有 `lane1`～`lane4`）：
+
+```json
+{
+  "camera_name": "radar1",
+  "laneFlow": {
+    "device_id": "2653",
+    "hours": [{
+      "hour": "2026-12-16-15",
+      "start": "2026-12-16T15:00:00+08:00",
+      "end": "2026-12-16T16:00:00+08:00",
+      "lanes": {
+        "lane1": {"averageSpeed": 55.0, "averageLength": 9.0,
+                  "spaceOccupyRatio": 15.0, "jamStateName": "通畅"},
+        "lane2": {"averageSpeed": 0.0, "averageLength": 0.0,
+                  "spaceOccupyRatio": 0.0, "jamStateName": "未知"},
+        "lane3": {"averageSpeed": 0.0, "averageLength": 0.0,
+                  "spaceOccupyRatio": 0.0, "jamStateName": "未知"},
+        "lane4": {"averageSpeed": 0.0, "averageLength": 0.0,
+                  "spaceOccupyRatio": 0.0, "jamStateName": "未知"}
+      }
+    }]
+  }
+}
+```
+
+- 不带 `start`/`end` 时返回当前香港小时统计，窗口截至最近一个已结束的 15 分钟整点（如 16:20 返回 16:00–16:15），每 15 分钟更新一次；webhook 也按该窗口每 15 分钟推送。
+- 指定 `start`/`end` 时按 `[start,end)` 分小时返回覆盖的每个小时（含空小时），`start`/`end` 为与整点小时或查询范围的重叠窗口。
+- 每车道小时口径：`averageSpeed` 按 `vehicles` 加权平均；`averageLength` 为小时总车长 / 总车辆数（设备 `averageLength` 为车长累计值）；`spaceOccupyRatio` 为样本算术平均；`jamStateName` 取出现次数最多状态，平局按 `拥堵` > `未知` > `通畅`。
+
+## 6. 超速、交通事故事件与累计数量
 
 ```http
-GET /api/traffic/events?start=2026-12-02T00:00:00%2B08:00&end=2026-12-03T00:00:00%2B08:00&after=0&limit=1000
+GET /api/traffic/events
+GET /api/traffic/events?start=2026-12-16T15:00:00%2B08:00&end=2026-12-16T17:00:00%2B08:00
+GET /api/traffic/events?hour=2026-12-16-16&event_type=accident
 Authorization: Bearer <TOKEN>
 ```
 
+仅返回超速（`trafficOverspeed`）和交通事故（`trafficAccident`）两类事件，车辆缓行不再上报，也不返回交通流量统计等其他类型。
+
 | 参数 | 必填 | 说明 |
 | --- | --- | --- |
-| `start` / `end` | 范围查询时成对提供 | 时间规则见第 3.1 节 |
-| `camera_id` | 否 | 只返回指定摄像头；不传返回库中全部匹配事件 |
-| `after` | 否 | 非负整数，默认 0；只返回 `event_id > after` 的记录 |
-| `limit` | 否 | 每页数量，1–1000，默认 100 |
+| `start` / `end` | 否（成对提供） | 带时区的 ISO 8601，按 `[start,end)` 查询并返回该时间段的累计事件数 |
+| `hour` | 否 | `YYYY-MM-DD-HH`，查询指定小时 |
+| `event_time` | 否 | 精确到秒，兼容 `-` 和 `/`；省略 `hour` 时自动推导小时 |
+| `event_type` | 否 | `overspeed`（超速）或 `accident`（交通事故）；省略返回两类事件 |
 
-以下示例省略辅助跟踪字段：
+不带时间参数时统计口径为全部已归档小时（all-time）；带 `start`/`end` 时为该时间段内累计数值。响应字段：
 
 ```json
 {
   "scope": "range",
-  "window": {"start": "2026-12-02T00:00:00+08:00", "end": "2026-12-03T00:00:00+08:00"},
-  "generated_at": "2026-12-03T08:00:00.000+00:00",
+  "start": "2026-12-16T15:00:00+08:00",
+  "end": "2026-12-16T17:00:00+08:00",
+  "window": {"start": "2026-12-16T15:00:00+08:00", "end": "2026-12-16T17:00:00+08:00"},
+  "generated_at": "2026-12-16T17:00:05.000+00:00",
+  "event_type": null,
+  "count": 1,
+  "overspeed": 0,
+  "accident": 1,
   "events": [{
-    "event_id": 123,
-    "camera_id": "example-camera-id",
-    "camera_name": "T2751",
-    "sequence": 42,
-    "crossed_at": "2026-12-02T01:00:00.000+00:00",
-    "class_id": 8,
-    "class_name": "Private Car"
-  }],
-  "next_after": 123,
-  "has_more": false
+    "eventName": "交通事故",
+    "eventTypeString": "trafficAccident",
+    "event": {"eventType": 22, "eventName": "交通事故", "eventTime": "2026/12/16 16:10:10"},
+    "imageUrl": ""
+  }]
 }
 ```
 
-`event_id` 是当前事件库内全局递增的入库编号，用于游标与去重；`sequence` 是单摄像头事件序号；`crossed_at` 是过线时间（上例对应北京时间 12 月 2 日 09:00）。事件还可能包含 `track_id`、`tracking_epoch`、`crossing_x`、`crossing_y`、`video_time_s`、`predicted` 等辅助字段；跟踪编号不能作为跨摄像头或永久车辆标识。
+- `overspeed`、`accident` 是统计窗口内两种事件各自的累计数量；`count` 是当前 `event_type` 筛选后返回的 `events` 条数。
+- `events` 结构、`event` 的 27 个字段及 `imageUrl` 见第 8 节；按事件时间升序，不包含车辆缓行事件。
+- 不传 `start`/`end` 且不传 `hour`/`event_time` 时 `scope="all_time"`；传小时时 `scope="hour"`；传时间段时 `scope="range"`。
+- 时间参数规则与 `radar-events` 一致，非法或未知参数返回 400。晚到事件会追加到对应小时文件，当前小时结果可能继续变化。
 
-分页流程：
+### 6.1 兼容逐车过线分页
 
-1. 第一页用 `after=0`；处理并可靠保存本页后保存 `next_after`。
-2. `has_more=true` 时继续请求，将 `after` 改为上一页 `next_after`，保持相同 `start/end/camera_id`。
-3. `has_more=false` 表示本次查询已读完；空结果为 `events=[]`，`next_after` 保持传入值。
-4. 请求失败可用原游标重试，消费端按 `event_id` 去重；切换窗口或摄像头时使用独立游标，从 0 开始。
+传 `after`、`limit` 或 `camera_id` 时保留原逐车过线明细分页接口（视频检测数据，与超速/交通事故统计口径不同）：
 
-结果按 `event_id` 升序，跨摄像头不保证按过线时间全局排序。不带时间参数时保留原增量分页行为。
+```http
+GET /api/traffic/events?start=2026-12-02T00:00:00%2B08:00&end=2026-12-03T00:00:00%2B08:00&after=0&limit=1000
+```
+
+参数：`camera_id`、`after`（默认 0）、`limit`（1–1000，默认 100）、成对 `start`/`end`。响应保留 `scope/window/generated_at/events/next_after/has_more`，每辆车一条过线记录（`event_id`、`camera_id`、`camera_name`、`sequence`、`crossed_at`、`class_id`、`class_name` 等）及原游标分页流程，不返回超速/交通事故累计数量。
 
 ## 7. 分车道交通流量统计
 
@@ -314,7 +360,7 @@ Authorization: Bearer <TOKEN>
 | --- | --- | --- |
 | `hour` | 是（或由 `event_time` 推导，或改用 `start`/`end`） | `YYYY-MM-DD-HH`，如 `2026-12-16-15` |
 | `start` / `end` | 否（成对提供） | 带时区的 ISO 8601，按 `[start, end)` 跨小时查询；不能与 `hour`/`event_time` 混用 |
-| `lane` | 否 | `1`、`2`、`3`、`4`；不传返回 `lane1`～`lane4` |
+| `lane` | 否 | 正整数；不传返回源数据实际出现的所有 `laneN` 键（不固定为 1～4） |
 | `event_time` | 否 | 兼容 `YYYY-MM-DD HH:MM:SS` 和 `YYYY/MM/DD HH:MM:SS`；精确匹配事件时间 |
 
 ```json
@@ -359,26 +405,26 @@ Authorization: Bearer <TOKEN>
 | `density` | float | 车辆密度 辆/km |
 | `jamStateName` | string | 道路拥挤状况名称：`未知` / `通畅` / `拥堵` |
 
-- 传 `lane` 时，`trafficFlow` 只包含对应 `laneN` 键；不传时包含 `eventTime`、`lane1`、`lane2`、`lane3`、`lane4`，无数据的车道返回空数组 `[]`。
+- 传 `lane` 时，`trafficFlow` 只包含对应 `laneN` 键，事件源数据没有该车道时该事件不返回；不传时包含 `eventTime` 和源数据实际出现的 `laneN` 键，不固定补齐 `lane1`～`lane4`。
 - 一个事件在同一车道可能包含多条统计记录，按服务端返回顺序排列，不会合并或覆盖。
 - 按时间段查询示例：`GET /api/traffic/lane-flow?start=2026-12-16T15:00:00%2B08:00&end=2026-12-16T17:00:00%2B08:00&lane=2`，响应为 `{"start","end","lane","count","events":[...]}`，`events` 按事件时间升序；结果跨多个小时文件，未分页。
 - 只查询已按小时归档的数据，未分页；数据量大时建议缩短时间段或按 `hour` 查询。
 - 只读查询，不会写入或修改数据。
 
-## 8. 车辆超速、车辆缓行、交通事故事件
+## 8. 车辆超速、交通事故事件
 
 ```http
 GET /api/traffic/radar-events?hour=2026-12-16-16&event_type=accident
 Authorization: Bearer <TOKEN>
 ```
 
-数据来自大华透传的三类事件：超速、车辆缓行、交通事故。其他事件类型（如交通流量统计、未知事件）不在本接口返回，交通流量统计请使用第 7 节 `/api/traffic/lane-flow`。
+数据来自大华透传的超速、交通事故两类事件。车辆缓行已取消上报，不作为事件返回；交通流量统计等类型也不在本接口返回，交通流量统计请使用第 7 节 `/api/traffic/lane-flow`。响应同时提供当前统计窗口内 `overspeed`、`accident` 两类事件的累计数量。
 
 | 参数 | 必填 | 说明 |
 | --- | --- | --- |
 | `hour` | 是（或由 `event_time` 推导，或改用 `start`/`end`） | `YYYY-MM-DD-HH`，如 `2026-12-16-16` |
 | `start` / `end` | 否（成对提供） | 带时区的 ISO 8601，按 `[start, end)` 跨小时查询；不能与 `hour`/`event_time` 混用 |
-| `event_type` | 否 | `overspeed`（超速）、`slow`（车辆缓行）、`accident`（交通事故）；省略返回三类全部 |
+| `event_type` | 否 | `overspeed`（超速）、`accident`（交通事故）；省略返回两类全部；`slow` 已取消并返回 400 |
 | `event_time` | 否 | 兼容 `-` 和 `/`，精确匹配事件时间；省略 `hour` 时自动推导小时 |
 
 `event_type` 同时接受以下别名：
@@ -386,50 +432,51 @@ Authorization: Bearer <TOKEN>
 | 取值 | 对应 `eventTypeString` | 中文名 | alarmType |
 | --- | --- | --- | --- |
 | `overspeed` / `trafficOverspeed` / `0x106` / `超速` | `trafficOverspeed` | 超速 | 262 / 0x106 |
-| `slow` / `trafficSmallDisplacement` / `0x40c` / `车辆缓行` | `trafficSmallDisplacement` | 车辆缓行 | 1036 / 0x40c |
 | `accident` / `trafficAccident` / `0x16` / `交通事故` | `trafficAccident` | 交通事故 | 22 / 0x16 |
 
-响应示例（车辆缓行）：
+响应示例（交通事故）：
 
 ```json
 {
   "hour": "2026-12-16-16",
-  "event_type": "trafficSmallDisplacement",
+  "event_type": "trafficAccident",
   "event_time": null,
   "count": 1,
+  "overspeed": 0,
+  "accident": 1,
   "events": [{
-    "eventName": "车辆缓行",
-    "eventTypeString": "trafficSmallDisplacement",
+    "eventName": "交通事故",
+    "eventTypeString": "trafficAccident",
     "event": {
-      "eventType": 1036,
-      "eventName": "车辆缓行",
+      "eventType": 22,
+      "eventName": "交通事故",
       "plateNumber": "",
       "plateType": "",
-      "plateColor": "Unknown",
-      "vehicleColor": "Red",
-      "vehicleType": "MicroTruck",
-      "vehicleSize": "其他",
-      "vehicleLogo": "Unknown",
-      "boundingLeft": 3832,
-      "boundingTop": 600,
-      "boundingRight": 4088,
-      "boundingBottom": 1112,
+      "plateColor": "",
+      "vehicleColor": "",
+      "vehicleType": "",
+      "vehicleSize": "",
+      "vehicleLogo": "",
+      "boundingLeft": 0,
+      "boundingTop": 0,
+      "boundingRight": 0,
+      "boundingBottom": 0,
       "centerX": 0,
       "centerY": 0,
-      "bboxSource": "original",
-      "speed": 27,
-      "drivingDirection": "Approach",
-      "gpsLongitude": 114.12795358808339,
-      "gpsLatitude": 22.499159033388846,
+      "bboxSource": "",
+      "speed": 0,
+      "drivingDirection": "",
+      "gpsLongitude": 0.0,
+      "gpsLatitude": 0.0,
       "gpsAltitude": 0.0,
       "gpsSpeed": 0.0,
       "gpsBearing": 0.0,
       "lane": 1,
-      "illegalPlace": "",
-      "eventTime": "2026/12/16 16:02:32",
-      "receiveTime": "2026-12-16 16:02:33.286"
+      "illegalPlace": "BL08CC1RAJ00187",
+      "eventTime": "2026/12/16 16:10:10",
+      "receiveTime": "2026-12-16 16:10:11.698"
     },
-    "imageUrl": "/api/traffic/radar-events/image?hour=2026-12-16-16&sha256=<消息sha256>"
+    "imageUrl": ""
   }]
 }
 ```
@@ -473,8 +520,9 @@ Authorization: Bearer <TOKEN>
 
 - 设备未上报的字段按类型返回默认值：`0`、`0.0` 或 `""`。
 - `receiveTime` 位于 `event` 对象内；顶层不再重复返回 `receivedAt`。
-- 三类事件各自只返回上述固定字段；`raw` 原始结构体、图片 Base64 不在查询响应中返回。
-- 按时间段查询示例：`GET /api/traffic/radar-events?start=2026-12-16T15:00:00%2B08:00&end=2026-12-16T17:00:00%2B08:00&event_type=slow`，响应为 `{"start","end","event_type","count","events":[...]}`，`events` 按事件时间升序；结果跨多个小时文件，未分页。
+- 两类事件各自只返回上述固定字段；`raw` 原始结构体、图片 Base64 不在查询响应中返回。
+- 按时间段查询示例：`GET /api/traffic/radar-events?start=2026-12-16T15:00:00%2B08:00&end=2026-12-16T17:00:00%2B08:00&event_type=accident`，响应为 `{"start","end","event_type","count","overspeed","accident","events":[...]}`，`events` 按事件时间升序；结果跨多个小时文件，未分页。
+- `overspeed`、`accident` 为当前小时/时间段窗口内两类事件的累计数量；`count` 为按 `event_type` 筛选后返回的 `events` 条数。
 - 只查询已按小时归档的数据，未分页；晚到事件会追加到对应小时文件。
 - 事件时间过滤使用 `event_time` 参数时，需精确到秒；路径中的空格建议使用参数编码器或 `%20`。
 
@@ -616,11 +664,17 @@ curl --fail-with-body --max-time 30 --get "$BASE/api/traffic/lane-flow" \
   --data-urlencode 'end=2026-12-16T17:00:00+08:00' \
   --data-urlencode 'lane=2'
 
-# 三类雷达事件（按小时、按事件类型）
+# 雷达事件（超速/交通事故，按小时、按事件类型）
 curl --fail-with-body --max-time 30 --get "$BASE/api/traffic/radar-events" \
   -H "Authorization: Bearer $TOKEN" \
   --data-urlencode 'hour=2026-12-16-16' \
-  --data-urlencode 'event_type=slow'
+  --data-urlencode 'event_type=accident'
+
+# 超速/交通事故事件及累计数量（按时间段）
+curl --fail-with-body --max-time 30 --get "$BASE/api/traffic/events" \
+  -H "Authorization: Bearer $TOKEN" \
+  --data-urlencode 'start=2026-12-16T15:00:00+08:00' \
+  --data-urlencode 'end=2026-12-16T17:00:00+08:00'
 
 # 按精确事件时间查询（兼容 /）
 curl --fail-with-body --max-time 30 --get "$BASE/api/traffic/radar-events" \
@@ -633,7 +687,7 @@ curl --fail-with-body --max-time 30 --get "$BASE/api/traffic/radar-events" \
   -H "Authorization: Bearer $TOKEN" \
   --data-urlencode 'start=2026-12-16T15:00:00+08:00' \
   --data-urlencode 'end=2026-12-16T17:00:00+08:00' \
-  --data-urlencode 'event_type=slow'
+  --data-urlencode 'event_type=accident'
 
 # 全息车辆目标流（按小时）
 curl --fail-with-body --max-time 30 --get "$BASE/api/traffic/holo-objects" \
@@ -674,8 +728,8 @@ curl --fail-with-body --max-time 30 --get "$BASE/api/traffic/holo-objects" \
 
 服务方配置 webhook 后，会向接收地址 POST 累计车辆数量快照（与 `/api/traffic/counts` 基础结构一致）：
 
-- 不包含 `pcu`；包含 `veh/h`、`pcu/h`、`v/c`，默认按 15 分钟更新。
+- 不包含 `pcu`；包含 `veh/h`、`pcu/h`、`v/c` 和 `radar1` 的 `laneFlow` 小时统计，默认按 15 分钟更新。
 - 其他计数变化仍按原逻辑触发推送。
-- 同一 `revision` 可能因 15 分钟指标更新而重发；接收方在核心计数未变时应接受并覆盖这三个指标。
+- 同一 `revision` 可能因 15 分钟指标或 `laneFlow` 更新而重发；接收方在核心计数未变时应接受并覆盖这些字段。
 - 接收方按摄像头保存快照时直接覆盖，不能把累计值再次相加。
-- webhook 只推送车辆计数快照；`lane-flow`、`radar-events`、`holo-objects` 需通过上述 GET 接口按小时/时间段查询。
+- `lane-flow`、`radar-events`、`holo-objects` 明细仍通过上述 GET 接口按小时/时间段查询。
