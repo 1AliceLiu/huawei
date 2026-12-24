@@ -75,6 +75,9 @@ CAMERA_SETS = {
     "3149": "roundabout",
     "2763": "urban",
     "2762": "urban",
+    # Radar lane-flow (deviceId 2653) has no separate site classification yet;
+    # use Urban Standard (Ave) for lane-level PCU from classified holo tracks.
+    "radar1": "urban",
 }
 
 
@@ -161,6 +164,20 @@ def latest_interval_bounds(now=None, interval_seconds=900):
     end_epoch -= end_epoch % interval_seconds
     end = datetime.fromtimestamp(end_epoch, timezone.utc)
     start = end - timedelta(seconds=interval_seconds)
+    return (start.isoformat(timespec="milliseconds"), end.isoformat(timespec="milliseconds"))
+
+
+def rolling_hour_bounds(now=None, align_seconds=900, window_seconds=3600):
+    """Past-hour rolling window ending at the latest completed aligned boundary."""
+    end = now or datetime.now(timezone.utc)
+    if isinstance(end, str):
+        end = datetime.fromisoformat(end[:-1] + "+00:00" if end.endswith("Z") else end)
+    if end.tzinfo is None:
+        end = end.replace(tzinfo=timezone.utc)
+    end_epoch = int(end.timestamp())
+    end_epoch -= end_epoch % align_seconds
+    end = datetime.fromtimestamp(end_epoch, timezone.utc)
+    start = end - timedelta(seconds=window_seconds)
     return (start.isoformat(timespec="milliseconds"), end.isoformat(timespec="milliseconds"))
 
 

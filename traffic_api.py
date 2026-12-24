@@ -18,7 +18,7 @@ from ultralytics.trackers.byte_tracker import BYTETracker
 from ultralytics.utils import ROOT, YAML
 
 from region_calibration import calibration_matches_frame
-from pcu import latest_interval_bounds
+from pcu import latest_interval_bounds, rolling_hour_bounds
 from stage_timing import METRICS
 from traffic_count import LineCounter, MultiLineCounter
 import dahua_radar
@@ -88,6 +88,10 @@ def _parse_interval(value):
     if not 60 <= seconds <= 86400:
         raise ValueError("查询参数无效")
     return seconds
+
+
+def _utcnow():
+    return datetime.now(timezone.utc)
 
 
 class EventStore:
@@ -435,12 +439,31 @@ class TrafficHandlerMixin:
     radar_classification_dir = Path(os.environ.get(
         "RADAR_CLASSIFICATION_DIR", "/data/radar_classification"))
 
-    def _add_pcu(self, body):
+    def _add_pcu(self, body, counts_source=None):
         """Attach pcu to each camera in a counts response."""
         calculator = self.pcu_calculator
         for camera in body.get("cameras", []):
-            camera["pcu"] = (calculator.pcu(camera.get("camera_name"), camera.get("counts", []))
+            source = (counts_source.get(camera.get("camera_id"))
+                      if counts_source is not None else camera)
+            counts = source.get("counts", []) if isinstance(source, dict) else []
+            camera["pcu"] = (calculator.pcu(camera.get("camera_name"), counts)
                              if calculator is not None else 0)
+
+    def _add_window_metrics(self, body, counts_source, duration_s=3600):
+        """Attach rolling-window veh/h, pcu/h and v/c from the window counts."""
+        calculator = self.pcu_calculator
+        if calculator is None:
+            return
+        for camera in body.get("cameras", []):
+            name = camera.get("camera_name")
+            if not calculator.capacity(name):
+                continue
+            source = counts_source.get(camera.get("camera_id"))
+            counts = source.get("counts", []) if isinstance(source, dict) else []
+            metrics = calculator.interval_metrics(name, counts, duration_s)
+            camera["veh/h"] = metrics["veh/h"]
+            camera["pcu/h"] = metrics["pcu/h"]
+            camera["v/c"] = metrics["v/c"]
 
     def _add_latest_metrics(self, body, cameras, bounds, interval_seconds=900):
         """Attach the latest completed interval's veh/h, pcu/h and v/c."""
@@ -693,6 +716,7 @@ class TrafficHandlerMixin:
                 interval_requested = bool(parsed)
                 interval_seconds = parsed[0] if parsed else 900
                 bounds = _range_bounds(query)
+                rolling_now = _utcnow() if bounds is None else None
                 camera_id = query.get("camera_id", [None])[0]
                 camera_name = query.get("camera_name", [None])[0]
                 ensure_devices = []
@@ -704,7 +728,10 @@ class TrafficHandlerMixin:
                     self.dahua_folder,
                     start=bounds[0] if bounds else None,
                     end=bounds[1] if bounds else None,
-                    ensure_devices=ensure_devices)
+                    now=rolling_now,
+                    ensure_devices=ensure_devices,
+                    classification_dir=self.radar_classification_dir,
+                    pcu_calculator=self.pcu_calculator)
                 all_cameras, lane_mapping = dahua_radar.merge_lane_flow_cameras(
                     [(c.camera_id, c.name) for c in self.traffic_cameras], summaries)
                 cameras = [
@@ -715,11 +742,19 @@ class TrafficHandlerMixin:
                     status, body = 404, {"error": "摄像头不存在"}
                 else:
                     body = self.event_store.counts(cameras, bounds)
-                    self._add_pcu(body)
-                    self._add_latest_metrics(body, cameras, bounds, interval_seconds)
+                    if bounds is None:
+                        rolling_bounds = rolling_hour_bounds(rolling_now)
+                        rolling_body = self.event_store.counts(cameras, rolling_bounds)
+                        rolling_cameras = {item["camera_id"]: item
+                                           for item in rolling_body.get("cameras", [])}
+                        self._add_pcu(body, rolling_cameras)
+                        self._add_window_metrics(body, rolling_cameras, 3600)
+                    else:
+                        self._add_pcu(body)
+                        self._add_latest_metrics(body, cameras, bounds, interval_seconds)
                     if interval_requested:
                         interval_bounds = (bounds if bounds is not None else
-                                           _latest_interval_bounds(None, interval_seconds=interval_seconds))
+                                           rolling_hour_bounds(rolling_now))
                         self._add_intervals(body, cameras, interval_bounds, interval_seconds)
                     dahua_radar.attach_lane_flow(body.get("cameras", []), summaries, lane_mapping)
             else:

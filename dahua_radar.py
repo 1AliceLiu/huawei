@@ -1,5 +1,6 @@
 """Store DHNSS event-passthrough messages under the dahua-radar directory."""
 import base64
+from collections import Counter
 import binascii
 from datetime import datetime, timedelta, timezone
 import json
@@ -9,6 +10,8 @@ from pathlib import Path
 import re
 import threading
 from urllib.parse import urlencode
+
+from pcu import PcuCalculator
 
 _TIMESTAMP = re.compile(r"^(\d{4})[-/](\d{1,2})[-/](\d{1,2})[ T](\d{1,2}):(\d{2})(?::(\d{2}))?")
 LANE_FLOW_FIELDS = (
@@ -111,6 +114,7 @@ RADAR_EVENT_TYPE_SET = set(RADAR_EVENT_TYPE_ALIASES.values())
 TZ_LOCAL = timezone(timedelta(hours=8))
 LANE_FLOW_CAMERA_NAMES = {"2653": "radar1"}
 _JAM_PRIORITY = {"通畅": 0, "未知": 1, "拥堵": 2}
+_EVENT_TIME_FIELD = re.compile(r'"eventTime"\s*:\s*"([^"]+)"')
 
 
 def lane_flow_lane_number(key):
@@ -478,12 +482,10 @@ def _lane_flow_windows(start=None, end=None, now=None, align_seconds=900):
         stamp = _aware_local(stamp).astimezone(timezone.utc)
     elif stamp.tzinfo is None:
         stamp = stamp.replace(tzinfo=timezone.utc)
-    local = stamp.astimezone(TZ_LOCAL)
     epoch = int(stamp.timestamp())
     cutoff = datetime.fromtimestamp(epoch - epoch % align_seconds, timezone.utc).astimezone(TZ_LOCAL)
-    hour_start = local.replace(minute=0, second=0, microsecond=0)
-    return [{"hour": hour_start.strftime("%Y-%m-%d-%H"), "start": hour_start,
-             "end": max(hour_start, min(cutoff, hour_start + timedelta(hours=1)))}]
+    start = cutoff - timedelta(hours=1)
+    return [{"hour": cutoff.strftime("%Y-%m-%d-%H"), "start": start, "end": cutoff}]
 
 
 def _lane_flow_number(item, key):
@@ -493,7 +495,7 @@ def _lane_flow_number(item, key):
     return 0.0
 
 
-def _lane_flow_summary(items):
+def _lane_flow_summary(items, pcu=0):
     samples = len(items)
     vehicles = weighted_speed = length_sum = space_sum = 0.0
     jam_counts = {}
@@ -513,37 +515,158 @@ def _lane_flow_summary(items):
     space_ratio = space_sum / samples if samples else 0.0
     jam_state = (max(jam_counts, key=lambda name: (jam_counts[name], _JAM_PRIORITY.get(name, 1)))
                  if jam_counts else "未知")
-    return {"averageSpeed": round(average_speed, 3),
+    return {"veh": int(vehicles + 0.5),
+            "pcu": int(pcu),
+            "averageSpeed": round(average_speed, 3),
             "averageLength": round(average_length, 3),
             "spaceOccupyRatio": round(space_ratio, 3),
             "jamStateName": jam_state}
 
 
-def lane_flow_summaries(root, start=None, end=None, now=None, ensure_devices=()):
-    """Hourly per-lane summaries from lane-flow data, keyed by device/camera name."""
+def _holo_lane_number(item):
+    road = item.get("roadwayNumber")
+    if isinstance(road, int) and not isinstance(road, bool) and road > 0:
+        return road
+    lane = item.get("lane")
+    if isinstance(lane, int) and not isinstance(lane, bool) and lane != 255:
+        if lane == 0:
+            return 1
+        if lane > 0:
+            return lane
+    return None
+
+
+def _holo_lane_class_counts(root, windows, classification_dir=None):
+    """Unique classified holo Vehicle tracks per device/window/lane."""
+    result = {}
+    for window_index, window in enumerate(windows):
+        if window["start"] >= window["end"]:
+            continue
+        source_hours = []
+        cursor = window["start"].replace(minute=0, second=0, microsecond=0)
+        while cursor < window["end"]:
+            source_hours.append(cursor.strftime("%Y-%m-%d-%H"))
+            cursor += timedelta(hours=1)
+        tracks = {}
+        for hour_key in source_hours:
+            path = holo_events_path(root, hour_key)
+            if not path.is_file():
+                continue
+            try:
+                classification = (load_holo_classification(
+                    classification_dir, hour_key, window["start"], window["end"])
+                    if classification_dir is not None else {})
+            except OSError:
+                classification = {}
+            with path.open(encoding="utf-8") as file:
+                for line in file:
+                    if not line.strip():
+                        continue
+                    match = _EVENT_TIME_FIELD.search(line[:2048])
+                    if match:
+                        quick = parse_timestamp(match.group(1))
+                        if quick is not None:
+                            quick = quick.replace(tzinfo=TZ_LOCAL)
+                            if not window["start"] <= quick < window["end"]:
+                                continue
+                    try:
+                        payload = json.loads(line)
+                    except ValueError:
+                        continue
+                    if payload.get("type") != "holo" or payload.get("name") != "VehicleInOut":
+                        continue
+                    parsed = parse_timestamp(payload.get("eventTime"))
+                    if parsed is None or parsed.strftime("%Y-%m-%d-%H") != hour_key:
+                        continue
+                    if not window["start"] <= parsed.replace(tzinfo=TZ_LOCAL) < window["end"]:
+                        continue
+                    objects = payload.get("objects")
+                    if not isinstance(objects, list):
+                        continue
+                    entries = classification.get(classification_frame_key(payload), {})
+                    radar_classes = {}
+                    for index, item in enumerate(objects):
+                        if not isinstance(item, dict) or item.get("objectType") != "Vehicle":
+                            continue
+                        entry = entries.get(index)
+                        class_name = None
+                        if (isinstance(entry, dict) and entry.get("carTypeReplaced")
+                                and isinstance(entry.get("carType"), str) and entry["carType"]):
+                            class_name = entry["carType"]
+                        elif isinstance(item.get("carType"), str) and item["carType"]:
+                            class_name = item["carType"]
+                        if class_name and not item.get("objectId") and item.get("radarId"):
+                            radar_classes[item["radarId"]] = class_name
+                    frame_tracks = {}
+                    for index, item in enumerate(objects):
+                        if not isinstance(item, dict) or item.get("objectType") != "Vehicle":
+                            continue
+                        oid = item.get("objectId")
+                        if not isinstance(oid, int) or isinstance(oid, bool) or oid <= 0:
+                            continue
+                        lane = _holo_lane_number(item)
+                        entry = entries.get(index)
+                        class_name = None
+                        if (isinstance(entry, dict) and entry.get("carTypeReplaced")
+                                and isinstance(entry.get("carType"), str) and entry["carType"]):
+                            class_name = entry["carType"]
+                        elif isinstance(item.get("carType"), str) and item["carType"]:
+                            class_name = item["carType"]
+                        if class_name is None and item.get("radarId") in radar_classes:
+                            class_name = radar_classes[item["radarId"]]
+                        device_id = str(payload.get("deviceId", ""))
+                        if not device_id:
+                            continue
+                        record = frame_tracks.setdefault(
+                            (device_id, oid), {"lane": None, "class": None})
+                        if lane is not None and record["lane"] is None:
+                            record["lane"] = lane
+                        if class_name and record["class"] is None:
+                            record["class"] = class_name
+                    for (device_id, oid), record in frame_tracks.items():
+                        device_tracks = tracks.setdefault(device_id, {})
+                        track = device_tracks.setdefault(
+                            oid, {"lanes": Counter(), "classes": Counter()})
+                        if record["lane"] is not None:
+                            track["lanes"][record["lane"]] += 1
+                        if record["class"]:
+                            track["classes"][record["class"]] += 1
+        for device_id, device_tracks in tracks.items():
+            window_result = result.setdefault(device_id, {}).setdefault(window_index, {})
+            for track in device_tracks.values():
+                if not track["lanes"] or not track["classes"]:
+                    continue
+                lane = max(track["lanes"].items(), key=lambda item: (item[1], -item[0]))[0]
+                class_name = max(track["classes"].items(), key=lambda item: (item[1], item[0]))[0]
+                window_result.setdefault(f"lane{lane}", Counter())[class_name] += 1
+    return result
+
+def lane_flow_summaries(root, start=None, end=None, now=None, ensure_devices=(),
+                        classification_dir=None, pcu_calculator=None):
+    """Per-lane summaries from lane-flow data, keyed by device/camera name."""
     windows = _lane_flow_windows(start, end, now)
-    hours = {window["hour"]: window for window in windows}
     if start is not None or end is not None:
         events = query_lane_flow(root, start=_aware_local(start).isoformat(),
                                  end=_aware_local(end).isoformat())
+    elif windows and windows[0]["start"] < windows[0]["end"]:
+        events = query_lane_flow(root, start=windows[0]["start"].isoformat(),
+                                 end=windows[0]["end"].isoformat())
     else:
-        window = windows[0]
-        events = (query_lane_flow(root, hour=window["hour"])
-                  if window["start"] < window["end"] else [])
+        events = []
+    holo_classes = _holo_lane_class_counts(root, windows, classification_dir) if windows else {}
     buckets, device_lanes = {}, {}
     for device_id in ensure_devices:
         device_id = str(device_id)
-        buckets[device_id] = {hour_key: {} for hour_key in hours}
+        buckets[device_id] = {index: {} for index in range(len(windows))}
         device_lanes[device_id] = {}
     for event in events:
         parsed = parse_timestamp(event.get("eventTime"))
         if parsed is None:
             continue
-        window = hours.get(parsed.strftime("%Y-%m-%d-%H"))
-        if window is None:
-            continue
         aware = parsed.replace(tzinfo=TZ_LOCAL)
-        if not window["start"] <= aware < window["end"]:
+        window_index = next((index for index, window in enumerate(windows)
+                             if window["start"] <= aware < window["end"]), None)
+        if window_index is None:
             continue
         device_id = event.get("deviceId")
         if device_id is None or str(device_id) == "":
@@ -552,32 +675,43 @@ def lane_flow_summaries(root, start=None, end=None, now=None, ensure_devices=())
         flow = event.get("trafficFlow")
         if not isinstance(flow, dict):
             continue
-        device_buckets = buckets.setdefault(device_id, {hour_key: {} for hour_key in hours})
+        device_buckets = buckets.setdefault(
+            device_id, {index: {} for index in range(len(windows))})
         lanes_seen = device_lanes.setdefault(device_id, {})
         for lane_key in lane_flow_keys(flow):
             lanes_seen[lane_flow_lane_number(lane_key)] = lane_key
             items = flow.get(lane_key)
-            bucket = device_buckets[window["hour"]].setdefault(lane_key, [])
+            bucket = device_buckets[window_index].setdefault(lane_key, [])
             if isinstance(items, list):
                 bucket.extend(item for item in items if isinstance(item, dict))
+    calculator = pcu_calculator or PcuCalculator()
     result = {}
     for device_id in sorted(buckets):
         lane_keys = [device_lanes[device_id][number]
                      for number in sorted(device_lanes.get(device_id, {}))]
         entries = []
-        for window in windows:
-            buckets_by_lane = buckets[device_id][window["hour"]]
+        for window_index, window in enumerate(windows):
+            buckets_by_lane = buckets[device_id][window_index]
+            window_classes = holo_classes.get(device_id, {}).get(window_index, {})
+            lanes = {}
+            for lane_key in lane_keys:
+                class_counts = window_classes.get(lane_key, {})
+                pcu = 0
+                if class_counts:
+                    pcu = calculator.pcu(
+                        lane_flow_camera_name(device_id),
+                        [{"class_name": name, "count": count}
+                         for name, count in sorted(class_counts.items())])
+                lanes[lane_key] = _lane_flow_summary(buckets_by_lane.get(lane_key, []), pcu)
             entries.append({
                 "hour": window["hour"],
                 "start": window["start"].isoformat(timespec="seconds"),
                 "end": window["end"].isoformat(timespec="seconds"),
-                "lanes": {lane_key: _lane_flow_summary(buckets_by_lane.get(lane_key, []))
-                          for lane_key in lane_keys}})
+                "lanes": lanes})
         result[device_id] = {"device_id": device_id,
                              "camera_name": lane_flow_camera_name(device_id),
                              "hours": entries}
     return result
-
 
 def _name_has_device(name, device_id):
     return bool(name and device_id and re.search(
@@ -655,16 +789,25 @@ def holo_classification_path(root, hour_key):
     return Path(root) / hour_key[:10] / f"holo-classification-{hour_key}.jsonl"
 
 
-def load_holo_classification(root, hour_key):
+def load_holo_classification(root, hour_key, start=None, end=None):
     path = holo_classification_path(root, hour_key)
     index = {}
     if not path.is_file():
         return index
+    windowed = start is not None or end is not None
     try:
         with path.open(encoding="utf-8") as file:
             for line in file:
                 if not line.strip():
                     continue
+                if windowed:
+                    match = _EVENT_TIME_FIELD.search(line[:2048])
+                    if match:
+                        parsed = parse_timestamp(match.group(1))
+                        if parsed is not None:
+                            aware = parsed.replace(tzinfo=TZ_LOCAL)
+                            if (start is not None and aware < start) or (end is not None and aware >= end):
+                                continue
                 try:
                     entry = json.loads(line)
                 except ValueError:

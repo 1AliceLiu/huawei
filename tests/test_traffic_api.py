@@ -1,6 +1,7 @@
 import http.client
 import json
 import sqlite3
+from datetime import datetime, timezone
 from pathlib import Path
 import tempfile
 import unittest
@@ -149,11 +150,59 @@ class TrafficAPITests(unittest.TestCase):
         self.assertEqual(cumulative, previous)
 
     def test_counts_api_adds_pcu_without_changing_store_payload(self):
-        self.range_fixture()
-        status, body = self.get_api("counts")
+        for camera, timestamp, label in [
+            ("a", "2026-12-01T00:29:59.000+00:00", 1),
+            ("a", "2026-12-01T00:30:00.000+00:00", 0),
+            ("a", "2026-12-01T01:10:00.000+00:00", 0),
+            ("a", "2026-12-01T01:20:00.000+00:00", 1),
+            ("b", "2026-12-01T00:45:00.000+00:00", 1),
+            ("b", "2026-12-01T02:30:00.000+00:00", 1),
+        ]:
+            self.store.append(camera, [dict(stored_event(label, NAMES[label]), crossed_at=timestamp)])
+        fixed = datetime(2026, 12, 1, 1, 30, tzinfo=timezone.utc)
+        with patch("traffic_api._utcnow", return_value=fixed):
+            status, body = self.get_api("counts")
         self.assertEqual(status, 200)
-        self.assertEqual([c["pcu"] for c in body["cameras"]], [5, 2])
+        self.assertEqual([c["pcu"] for c in body["cameras"]], [4, 2])
+        self.assertEqual([c["total"] for c in body["cameras"]], [4, 2])
         self.assertNotIn("pcu", self.store.counts([("a", "cam-a"), ("b", "cam-b")])["cameras"][0])
+
+    def test_counts_api_default_pcu_veh_vc_use_rolling_past_hour(self):
+        for camera, timestamp, label in [
+            ("a", "2026-12-01T00:29:59.999+00:00", 0),
+            ("a", "2026-12-01T00:30:00.000+00:00", 0),
+            ("a", "2026-12-01T01:10:00.000+00:00", 1),
+            ("a", "2026-12-01T01:30:00.000+00:00", 1),
+            ("b", "2026-12-01T00:40:00.000+00:00", 1),
+        ]:
+            self.store.append(camera, [dict(stored_event(label, NAMES[label]), crossed_at=timestamp)])
+        self.pcu = PcuCalculator(
+            camera_sets={"cam-a": "urban", "cam-b": "signal"},
+            coefficients={"urban": {"Car": 1.0, "Truck": 1.5},
+                          "signal": {"Car": 1.0, "Truck": 2.0}},
+            capacities={"cam-a": 10, "cam-b": 20},
+            log=lambda *_: None,
+        )
+        fixed = datetime(2026, 12, 1, 1, 30, tzinfo=timezone.utc)
+        with patch("traffic_api._utcnow", return_value=fixed):
+            status, body = self.get_api("counts")
+        self.assertEqual(status, 200)
+        a, b = body["cameras"]
+        self.assertEqual((a["total"], a["pcu"], a["veh/h"], a["pcu/h"], a["v/c"]),
+                         (4, 3, 2, 3, 0.3))
+        self.assertEqual((b["total"], b["pcu"], b["veh/h"], b["pcu/h"], b["v/c"]),
+                         (1, 2, 1, 2, 0.1))
+        with patch("traffic_api._utcnow", return_value=fixed):
+            status, body = self.get_api("counts", intervals="15min")
+        self.assertEqual(status, 200)
+        intervals = body["cameras"][0]["intervals"]
+        self.assertEqual(len(intervals), 4)
+        self.assertEqual([(item["start"], item["total"], item["pcu"])
+                          for item in intervals],
+                         [("2026-12-01T00:30:00.000+00:00", 1, 1),
+                          ("2026-12-01T00:45:00.000+00:00", 0, 0),
+                          ("2026-12-01T01:00:00.000+00:00", 1, 2),
+                          ("2026-12-01T01:15:00.000+00:00", 0, 0)])
 
     def test_counts_api_adds_latest_15m_metrics_without_intervals(self):
         for camera, timestamp, label in [
@@ -231,7 +280,7 @@ class TrafficAPITests(unittest.TestCase):
         self.assertEqual(self.get_api("counts", intervals="1.5h", **window)[0], 400)
         status, body = self.get_api("counts", intervals="15min")
         self.assertEqual(status, 200)
-        self.assertEqual(len(body["cameras"][0]["intervals"]), 1)
+        self.assertEqual(len(body["cameras"][0]["intervals"]), 4)
         self.assertIn("veh/h", body["cameras"][0])
 
     def test_day_query_returns_96_15m_intervals(self):

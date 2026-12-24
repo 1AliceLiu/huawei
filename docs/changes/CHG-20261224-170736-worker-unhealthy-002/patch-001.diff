@@ -1,0 +1,157 @@
+diff --git a/dahua_radar.py b/dahua_radar.py
+index c477a2c..315e927 100644
+--- a/dahua_radar.py
++++ b/dahua_radar.py
+@@ -117,10 +117,20 @@ TZ_LOCAL = timezone(timedelta(hours=8))
+ _EVENT_TIME_FIELD_BYTES = re.compile(rb'"eventTime"\s*:\s*"([^"]+)"')
+ _INDEX_CACHE_LIMIT = 4
+ _holo_index_lock = threading.Lock()
++_holo_index_locks = {}
+ _holo_event_indexes = OrderedDict()
+ _holo_class_indexes = OrderedDict()
+ 
+ 
++def _hour_lock(kind, key):
++    with _holo_index_lock:
++        lock = _holo_index_locks.get((kind, key))
++        if lock is None:
++            lock = threading.Lock()
++            _holo_index_locks[(kind, key)] = lock
++        return lock
++
++
+ def raw_events_path(root, hour):
+     return Path(root) / hour[:10] / f"raw-events-{hour}.jsonl"
+ 
+@@ -389,18 +399,22 @@ def _holo_hour_entries(root, hour_key):
+     """Incrementally index one holo hour by (event time, byte offset, line length)."""
+     key = (str(root), hour_key)
+     path = holo_events_path(root, hour_key)
+-    with _holo_index_lock:
+-        index = _holo_event_indexes.get(key)
++    with _hour_lock("events", key):
++        with _holo_index_lock:
++            index = _holo_event_indexes.get(key)
+         try:
+             stat = path.stat()
+         except OSError:
+             stat = None
+         if stat is None:
+-            _holo_event_indexes.pop(key, None)
++            if index is not None:
++                with _holo_index_lock:
++                    _holo_event_indexes.pop(key, None)
+             return ()
+-        if index is None or index["inode"] != stat.st_ino or stat.st_size < index["offset"]:
++        replaced = (index is None or index["inode"] != stat.st_ino
++                    or stat.st_size < index["offset"])
++        if replaced:
+             index = {"inode": stat.st_ino, "offset": 0, "entries": []}
+-            _holo_event_indexes[key] = index
+         if stat.st_size > index["offset"]:
+             offset = index["offset"]
+             changed = False
+@@ -426,9 +440,11 @@ def _holo_hour_entries(root, hour_key):
+             if changed:
+                 # Late events may be appended out of order; keep time lookup ordered.
+                 index["entries"].sort(key=lambda item: (item[0], item[1]))
+-        _holo_event_indexes.move_to_end(key)
+-        while len(_holo_event_indexes) > _INDEX_CACHE_LIMIT:
+-            _holo_event_indexes.popitem(last=False)
++        with _holo_index_lock:
++            _holo_event_indexes[key] = index
++            _holo_event_indexes.move_to_end(key)
++            while len(_holo_event_indexes) > _INDEX_CACHE_LIMIT:
++                _holo_event_indexes.popitem(last=False)
+         return tuple(index["entries"])
+ 
+ 
+@@ -436,18 +452,22 @@ def _holo_classification_index(root, hour_key):
+     """Incrementally index classification rows for the fields used by the query API."""
+     key = (str(root), hour_key)
+     path = holo_classification_path(root, hour_key)
+-    with _holo_index_lock:
+-        index = _holo_class_indexes.get(key)
++    with _hour_lock("classification", key):
++        with _holo_index_lock:
++            index = _holo_class_indexes.get(key)
+         try:
+             stat = path.stat()
+         except OSError:
+             stat = None
+         if stat is None:
+-            _holo_class_indexes.pop(key, None)
++            if index is not None:
++                with _holo_index_lock:
++                    _holo_class_indexes.pop(key, None)
+             return {}
+-        if index is None or index["inode"] != stat.st_ino or stat.st_size < index["offset"]:
++        replaced = (index is None or index["inode"] != stat.st_ino
++                    or stat.st_size < index["offset"])
++        if replaced:
+             index = {"inode": stat.st_ino, "offset": 0, "index": {}}
+-            _holo_class_indexes[key] = index
+         if stat.st_size > index["offset"]:
+             offset = index["offset"]
+             try:
+@@ -473,9 +493,11 @@ def _holo_classification_index(root, hour_key):
+                 index["offset"] = offset
+             except OSError:
+                 pass
+-        _holo_class_indexes.move_to_end(key)
+-        while len(_holo_class_indexes) > _INDEX_CACHE_LIMIT:
+-            _holo_class_indexes.popitem(last=False)
++        with _holo_index_lock:
++            _holo_class_indexes[key] = index
++            _holo_class_indexes.move_to_end(key)
++            while len(_holo_class_indexes) > _INDEX_CACHE_LIMIT:
++                _holo_class_indexes.popitem(last=False)
+         return index["index"]
+ 
+ 
+diff --git a/tests/test_traffic_queries.py b/tests/test_traffic_queries.py
+index 9ff7a75..a8a92b8 100644
+--- a/tests/test_traffic_queries.py
++++ b/tests/test_traffic_queries.py
+@@ -1,3 +1,4 @@
++from concurrent.futures import ThreadPoolExecutor
+ import http.client
+ import json
+ from pathlib import Path
+@@ -6,6 +7,7 @@ import unittest
+ from unittest.mock import patch
+ from urllib.parse import quote, urlencode
+ 
++import dahua_radar
+ from dahua_radar import HOLO_OBJECT_FIELDS, LANE_FLOW_FIELDS, RADAR_EVENT_FIELDS
+ from realtime_web import MJPEGHandler, serve
+ 
+@@ -375,6 +377,28 @@ class TrafficQueryTests(unittest.TestCase):
+         self.assertEqual((status, body["count"]), (200, 1))
+         self.assertEqual(body["events"][0]["eventTime"], "2026-12-17 20:00:02.100")
+ 
++    def test_holo_index_concurrent_queries_are_isolated_and_consistent(self):
++        rows = {}
++        for hour, minute in (("2026-12-17-21", 0), ("2026-12-17-22", 0)):
++            records = []
++            for second in range(5):
++                records.append({
++                    "type": "holo", "name": "VehicleInOut", "deviceId": "2653",
++                    "channel": 0, "eventTime": f"2026-12-17 {hour[-2:]}:{minute:02d}:{second:02d}.100",
++                    "sequence": second, "frameSequence": second,
++                    "objects": [{"objectId": second, "carType": 1}]})
++            self.write_holo_hour(hour, records)
++            rows[hour] = 5
++
++        def call(hour):
++            return len(dahua_radar.query_holo_objects(
++                self.dahua, hour=hour, classification_dir=self.classification))
++
++        jobs = [hour for hour in rows for _ in range(8)]
++        with ThreadPoolExecutor(max_workers=8) as pool:
++            counts = list(pool.map(call, jobs))
++        self.assertEqual(counts, [rows[hour] for hour in jobs])
++
+     def test_radar_events_query_three_types_with_exact_fields(self):
+         common = {
+             "eventType": 0, "eventName": "", "plateNumber": "", "plateType": "",

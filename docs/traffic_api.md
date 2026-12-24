@@ -5,7 +5,7 @@
 
 ## 按北京时间查询车辆统计与明细
 
-可在 `/api/traffic/counts` 和 `/api/traffic/events` 中成对增加 `start`、`end`。不带这两个参数时，原累计统计、事件分页和推送行为保持不变；当前生产累计统计使用 `scope: "since_cutover"` 及原计数基线。
+可在 `/api/traffic/counts` 和 `/api/traffic/events` 中成对增加 `start`、`end`。不带这两个参数时，原累计 `total`/`counts` 统计、事件分页和推送累计快照行为保持不变；但 `pcu`、`veh/h`、`pcu/h`、`v/c` 和 `laneFlow` 的 `veh`/`pcu` 统一使用过去 1 小时滚动窗口（截至最近已结束的 15 分钟整点，每 15 分钟更新）。当前生产累计统计使用 `scope: "since_cutover"` 及原计数基线。
 
 时间必须是带时区的 ISO 8601。北京时间使用 `+08:00`，URL 中的 `+` 必须编码为 `%2B`；也可由客户端的 query 参数编码器自动编码。服务端统一转 UTC，按过线时间 `crossed_at` 查询左闭右开区间 `[start,end)`。
 
@@ -33,15 +33,15 @@ Authorization: Bearer <原token>
 }
 ```
 
-每个 camera 还返回整数 `pcu`：按该 cam 的系数集对同一份 `counts` 加权求和，四舍五入到整数。已配置容量的 cam 同时返回最后一个完整间隔的 `veh/h`、`pcu/h` 和 `v/c`（`pcu/h / 内部容量`，保留 3 位小数）；间隔默认 15 分钟，可由 `intervals` 修改；容量值本身不返回。未配置容量时不返回这三个字段。例如：
+每个 camera 还返回整数 `pcu`：不传 `start`/`end` 时按过去 1 小时滚动窗口（截至最近已结束的 15 分钟整点，每 15 分钟更新）内分类车辆数按该 cam 系数集加权求和、四舍五入到整数；传范围时按该窗口 counts 加权。已配置容量的 cam 同时返回 `veh/h`、`pcu/h` 和 `v/c`（`pcu/h / 内部容量`，保留 3 位小数）：不传 `start`/`end` 时这三个指标使用同一过去 1 小时滚动窗口（`veh/h` 等于窗口内车辆数、`pcu/h` 等于窗口内 PCU）；传范围时取范围内最后一个完整间隔。未配置容量时不返回这三个字段。例如：
 
 ```json
 {"pcu": 850, "veh/h": 480, "pcu/h": 540, "v/c": 0.318}
 ```
 
-`pcu`、`veh/h`、`pcu/h`、`v/c` 出现在查询 API 和 webhook 推送；查询 API 按 `intervals` 指定间隔，推送默认每 15 分钟更新，其他计数更新逻辑不变。系数集与映射见 [pcu_calculation_rules.md](pcu_calculation_rules.md)，容量映射见 [camera_capacity_mapping.md](camera_capacity_mapping.md)。未配置系数的 cam 返回 `pcu: 0` 并输出 `[pcu] WARNING` 日志；未配置容量的 cam 输出 `[vc] WARNING`。
+`pcu`、`veh/h`、`pcu/h`、`v/c` 出现在查询 API 和 webhook 推送；不传时间参数和推送时统一使用过去 1 小时滚动窗口、每 15 分钟更新；显式范围查询按范围统计/最后一个完整间隔。`total`/`counts` 累计快照逻辑不变。系数集与映射见 [pcu_calculation_rules.md](pcu_calculation_rules.md)，容量映射见 [camera_capacity_mapping.md](camera_capacity_mapping.md)。未配置系数的 cam 返回 `pcu: 0` 并输出 `[pcu] WARNING` 日志；未配置容量的 cam 输出 `[vc] WARNING`。
 
-`intervals` 支持 `Nmin`、`Nm`、`Nh` 或裸分钟数（1 分钟–24 小时，默认 15 分钟），`interval` 是等价别名。可单独使用，也可与 `start`/`end` 一起使用。不带时间范围时返回最后一个完整间隔的 `veh/h`、`pcu/h`、`v/c`，`intervals[]` 只含这 1 个桶；带时间范围时在指定时间段内按该间隔分桶。camera 顶层的 `veh/h`、`pcu/h`、`v/c` 仍是最后一个完整间隔的值。15 分钟一整天 96 个桶，30 分钟 48 个，1 小时 24 个；空桶也会返回 0。每个桶包含 `start`、`end`、`duration_s`、`partial`、`total`、`pcu`、`veh/h`、`pcu/h`、`v/c`。`veh/h` / `pcu/h` 按桶的实际 `duration_s` 归一化，首尾不完整桶不会被硬乘。
+`intervals` 支持 `Nmin`、`Nm`、`Nh` 或裸分钟数（1 分钟–24 小时，默认 15 分钟），`interval` 是等价别名。可单独使用，也可与 `start`/`end` 一起使用。不带时间范围时在最近 1 小时滚动窗口内按该间隔分桶（默认 15 分钟返回 4 个桶），camera 顶层 `veh/h`、`pcu/h`、`v/c` 是整 1 小时滚动窗口的值；带时间范围时在指定时间段内按该间隔分桶，camera 顶层为范围内最后一个完整间隔的值。15 分钟一整天 96 个桶，30 分钟 48 个，1 小时 24 个；空桶也会返回 0。每个桶包含 `start`、`end`、`duration_s`、`partial`、`total`、`pcu`、`veh/h`、`pcu/h`、`v/c`。`veh/h` / `pcu/h` 按桶的实际 `duration_s` 归一化，首尾不完整桶不会被硬乘。
 
 `counts` 的 `camera_name=radar1` 可查询大华 `lane-flow` 来源 cam（`deviceId=2653` 映射为 `radar1`），匹配到的 camera 对象增加 `laneFlow`：
 
@@ -55,13 +55,13 @@ Authorization: Bearer <原token>
       "start": "2026-12-16T15:00:00+08:00",
       "end": "2026-12-16T16:00:00+08:00",
       "lanes": {
-        "lane1": {"averageSpeed": 55.0, "averageLength": 9.0,
+        "lane1": {"veh": 4, "pcu": 4, "averageSpeed": 55.0, "averageLength": 9.0,
                   "spaceOccupyRatio": 15.0, "jamStateName": "通畅"},
-        "lane2": {"averageSpeed": 0.0, "averageLength": 0.0,
+        "lane2": {"veh": 0, "pcu": 0, "averageSpeed": 0.0, "averageLength": 0.0,
                   "spaceOccupyRatio": 0.0, "jamStateName": "未知"},
-        "lane3": {"averageSpeed": 0.0, "averageLength": 0.0,
+        "lane3": {"veh": 0, "pcu": 0, "averageSpeed": 0.0, "averageLength": 0.0,
                   "spaceOccupyRatio": 0.0, "jamStateName": "未知"},
-        "lane4": {"averageSpeed": 0.0, "averageLength": 0.0,
+        "lane4": {"veh": 0, "pcu": 0, "averageSpeed": 0.0, "averageLength": 0.0,
                   "spaceOccupyRatio": 0.0, "jamStateName": "未知"}
       }
     }]
@@ -70,9 +70,10 @@ Authorization: Bearer <原token>
 ```
 
 - `lanes` 的键按源数据实际出现的 `laneN` 动态提供（不固定为 `lane1`～`lane4`，不补齐缺失车道）。
-- 不带 `start`/`end` 时返回当前香港小时统计，窗口截至最近一个已结束的 15 分钟整点（如 16:20 返回 16:00–16:15），每 15 分钟更新一次。
+- 不带 `start`/`end` 时返回**过去 1 小时滚动窗口**，窗口截至最近一个已结束的 15 分钟整点（如 16:20 返回 15:15–16:15），每 15 分钟更新一次。
 - 带 `start`/`end` 时按 `[start,end)` 内每小时分桶，返回覆盖的每个小时（含空小时），`start`/`end` 为与查询范围或整点小时的实际重叠窗口。
-- 每车道小时口径：`averageSpeed` 按 `vehicles` 加权平均；`averageLength` 为小时总车长 / 总车辆数（设备 `averageLength` 实际为单车长累计值）；`spaceOccupyRatio` 为样本算术平均；`jamStateName` 取出现次数最多状态，平局按 `拥堵` > `未知` > `通畅`。
+- 每车道小时口径：`veh` 为窗口内该车道 `vehicles` 累计车辆数（整数）；`averageSpeed` 按 `vehicles` 加权平均；`averageLength` 为小时总车长 / 总车辆数（设备 `averageLength` 实际为单车长累计值）；`spaceOccupyRatio` 为样本算术平均；`jamStateName` 取出现次数最多状态，平局按 `拥堵` > `未知` > `通畅`。
+- 每车道 `pcu` 取自同一窗口该车道全息 `VehicleInOut` 的车辆分类结果（按 `objectId` 去重、分类替换后的 `carType`），使用现有 PCU 系数集加权并四舍五入（`radar1` 使用 Urban Standard / Ave）；未分类或无有效车道车辆不计。无范围查询与 `laneFlow` 一样使用过去 1 小时滚动窗口（截至最近已结束的 15 分钟整点，每 15 分钟刷新）；范围查询按小时桶计算。
 - webhook 推送同样携带 `laneFlow`，按 15 分钟窗口刷新；同一 `revision` 下只更新 `laneFlow`/15 分钟指标时接收方应覆盖，不拒绝。
 
 其他已有cam字段继续保留。`revision` 是返回cam在该窗口内的最大事件ID，无匹配事件为0；范围响应不带累计 `baseline`。`window` 回显客户端带时区的边界，`generated_at` 使用UTC。
@@ -138,7 +139,7 @@ ROI 应沿可见路面绘制，覆盖车辆到达终点线之前的一段路程�
 
 统计口径为 `all_time`：从该事件库中第一条过线事件起累计，包含历史事件，不按天清零，服务或跟踪器重启不清零。每辆车按过线时冻结的最终类别计一次。事件及数量在同一个 SQLite 事务中写入，失败时一起回滚。启动时从事件库重建数量缓存，以兼容旧版部署写入的历史事件。
 
-查询 API 与推送共用基础结构；查询 API 的每个 camera 额外包含整数 `pcu`。推送 payload 不带 `pcu`，但包含 `veh/h`、`pcu/h`、`v/c`，这三个字段按最后一个完整 15 分钟桶更新。下面示例是推送结构（只展示两个类别，实际包含模型全部类别，未出现的类别为 0）：
+查询 API 与推送共用基础结构；查询 API 的每个 camera 额外包含整数 `pcu`。推送 payload 不带 `pcu`，但包含 `veh/h`、`pcu/h`、`v/c`，这三个字段按过去 1 小时滚动窗口（截至最近已结束 15 分钟整点）每 15 分钟更新；laneFlow 的 veh/pcu 使用同一滚动窗口。下面示例是推送结构（只展示两个类别，实际包含模型全部类别，未出现的类别为 0）：
 
 ```json
 {
@@ -167,11 +168,11 @@ ROI 应沿可见路面绘制，覆盖车辆到达终点线之前的一段路程�
 
 `revision` 是所含统计对应的最大事件 ID；每路也有独立的 `revision`。`counting_since` / `updated_at` 为最早 / 最近过线事件时间，无事件时为 `null`，数量与 revision 为 0。`total` 等于各类别数量之和。接口拒绝未知或重复查询参数；不存在的 camera_id 返回 404。
 
-查询 API 的 counts 相机对象还包含整数 `pcu`；推送不包含 `pcu`，但包含 `veh/h`、`pcu/h`、`v/c`。推送中这三个指标按 15 分钟更新，其他计数更新逻辑不变。
+查询 API 的 counts 相机对象还包含整数 `pcu`；推送不包含 `pcu`，但包含 `veh/h`、`pcu/h`、`v/c`。推送中这三个指标按过去 1 小时滚动窗口每 15 分钟更新，其他计数更新逻辑不变。
 
 设置环境变量 `COUNTS_WEBHOOK_URL`（或启动参数 `--counts-webhook-url`）即可启用持续 HTTP POST 推送。可选 `COUNTS_WEBHOOK_TOKEN` 作为接收方的 Bearer token；不要把 token 写入代码、命令行或提交到 Git。HTTPS 接收地址须使用系统信任的有效证书。默认不设置接收地址时不推送。
 
-推送线程每秒检查一次，数量变化后发送所有摄像头的**完整累计快照**；首次启用也发送当前快照。数量未变化且 15 分钟指标未变化时不重复推送；进入新的 15 分钟桶后，即使计数未变，也会推送一次更新后的 `veh/h`、`pcu/h`、`v/c`。推送在独立线程运行，不等待接收方响应即可继续模型推理。已有逐车事件 API 保持原结构。
+推送线程每秒检查一次，数量变化后发送所有摄像头的**完整累计快照**；首次启用也发送当前快照。数量未变化且 15 分钟滚动指标未变化时不重复推送；进入新的 15 分钟整点后，即使累计计数未变，也会推送一次更新后的 `veh/h`、`pcu/h`、`v/c` 和 `laneFlow` 滚动窗口指标。推送在独立线程运行，不等待接收方响应即可继续模型推理。已有逐车事件 API 保持原结构。
 
 - 接收方按摄像头保存数量，直接用新快照覆盖，**不能把累计值再次相加**。
 - 同一 `revision` 可能因 15 分钟指标更新而重新推送；若核心计数未变，接收方应接受并覆盖 `veh/h`、`pcu/h`、`v/c`，不要仅因 `revision` 相同就拒绝。

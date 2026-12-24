@@ -87,7 +87,7 @@ Urban Standard 分 Ave / Hilly：
 |---|---|
 | Traffic Signal Design | cam2751, cam2748, cam2981, cam2750, cam2743, cam2744, cam2760, cam2761 |
 | Roundabout | cam3150, cam3151, cam2756, cam3149 |
-| Urban Standard（默认 Ave） | cam2763, cam2762 |
+| Urban Standard（默认 Ave） | cam2763, cam2762, radar1（lane-flow 来源 deviceId=2653） |
 
 线上 API 显示 `T2762` 等真实名称；`camera_key()` 会把 `14256` 等流 basename 和 `T2762` 统一映射到内部 key `2762`，具体对照见 `docs/camera_capacity_mapping.md`。
 
@@ -129,23 +129,24 @@ pcu = sum(counts[cls] * COEFF[coef_set][cls] for cls in CLASSES)
 ## 7. API 实现（Phase 1）
 
 - `GET /api/traffic/counts` 的每个 camera 对象新增整数 `pcu`。
-- 同一响应中，已配置容量的 cam 还返回最后一个完整间隔的：
-  - `veh/h`：车辆小时流率
-  - `pcu/h`：PCU 小时流率
+- 已配置容量的 cam 还返回：
+  - `veh/h`：不传 `start`/`end` 时为过去 1 小时滚动窗口内车辆数（等价小时流率）；传范围时为该范围内最后一个完整间隔的车辆小时流率
+  - `pcu/h`：同上口径的 PCU 小时流率（滚动窗口内等于窗口 PCU）
   - `v/c`：`round(pcu/h / 内部容量, 3)`；内部容量不返回
-  - 间隔默认 15 分钟，查询 API 可用 `intervals` 修改。
+  - 滚动窗口截至最近已结束的 15 分钟整点，每 15 分钟更新。
 - 容量映射在 `pcu.py` 的 `CAPACITIES`，说明和来源见 `docs/camera_capacity_mapping.md`。
 - 容量是筛查值，不是最终设计值；J14/J16 实际配时、J15 入口几何拿到后应替换。
 - 未配置容量的 cam：不返回 `veh/h`、`pcu/h`、`v/c`，启动时输出：
   `[vc] WARNING missing capacity mapping for camera_name=...`
-- 计算使用同一响应里的 `counts`：
-  - 不带 `start/end`：用 `since_cutover` 的同一份 counts；
-  - 带 `start/end`：用 `scope=range` 的同一份 counts。
+- 计算口径：
+  - 不带 `start/end`：`pcu`、`veh/h`、`pcu/h`、`v/c` 使用过去 1 小时滚动窗口内重新聚合的 counts（`total`/`counts` 累计快照保持不变），每 15 分钟整点刷新；
+  - 带 `start/end`：`pcu` 用该范围 counts；`veh/h`/`pcu/h`/`v/c` 用该范围内最后一个完整间隔。
 - 舍入：`int(total + 0.5)`，即四舍五入到整数。
 - `camera_name` 归一化：去掉前导 `cam` / `T`、忽略大小写；`cam3150`、`T3150`、`3150` 视为同一路；线上流名 `13163` 等按 `CAMERA_ALIASES` 映射到对应 T 号。
 - 系数集映射在 `pcu.py` 的 `CAMERA_SETS`；系数表在 `pcu.py` 的 `COEFFICIENTS`。
+- `laneFlow` 每车道 `pcu` 使用同一 `PcuCalculator` 与该车辆分类加权方式：从该时间段全息 `VehicleInOut` 车辆目标按 `objectId` 去重并按车道汇总分类替换后的 `carType`，再按 `radar1` 的 Urban Standard 系数计算整数 PCU；与 `laneFlow` 一致按过去 1 小时滚动窗口（截至最近已结束的 15 分钟整点）每 15 分钟刷新（webhook 同样携带）。
 - 未配置系数的 cam：返回 `pcu: 0`，启动时和首次请求时输出：
   `[pcu] WARNING camera_name=... missing coefficient set`
-- webhook：`EventStore.counts()` 保持原样；`CountsPublisher` 在推送快照中增加 `veh/h`、`pcu/h`、`v/c`，这三个字段按 15 分钟更新，其他计数更新逻辑不变。
-- `intervals` 支持 `Nmin`、`Nm`、`Nh` 或裸分钟数（1 分钟–24 小时，默认 15 分钟，`interval` 为别名）；可单独使用。单独使用时 `intervals[]` 只含最新 1 个桶，带 `start`/`end` 时返回区间内逐间隔桶。每个桶包含 `total`、`pcu`、`veh/h`、`pcu/h`、`v/c`，首尾不完整桶按实际 `duration_s` 归一化。
+- webhook：`EventStore.counts()` 保持原样；`CountsPublisher` 在推送快照中增加 `veh/h`、`pcu/h`、`v/c`，这三个字段按过去 1 小时滚动窗口每 15 分钟更新，`laneFlow` 的 `veh`/`pcu` 同窗口。
+- `intervals` 支持 `Nmin`、`Nm`、`Nh` 或裸分钟数（1 分钟–24 小时，默认 15 分钟，`interval` 为别名）；可单独使用。单独使用时在最近 1 小时滚动窗口内分桶（默认 15 分钟 4 个桶），带 `start`/`end` 时返回区间内逐间隔桶。每个桶包含 `total`、`pcu`、`veh/h`、`pcu/h`、`v/c`，首尾不完整桶按实际 `duration_s` 归一化。
 - 回滚：改动前文件备份在 `temp/pcu_phase1_backup_20261209_1130/`；恢复文件后重建 worker 镜像即可。

@@ -31,15 +31,15 @@
 ## 2. 口径
 
 ```text
-v/c = 最新完整间隔的 pcu/h / 内部容量
+v/c = pcu/h / 内部容量
 ```
 
 - `pcu` 沿用 `docs/pcu_calculation_rules.md` 的系数集。
-- `v/c`、`veh/h`、`pcu/h` 始终按最后一个完整间隔计算；默认 15 分钟，查询 API 可用 `intervals` 修改；`total`、`pcu` 仍按查询窗口统计。
+- 不传 `start`/`end` 时，`pcu`、`v/c`、`veh/h`、`pcu/h` 统一按过去 1 小时滚动窗口计算（截至最近已结束的 15 分钟整点，每 15 分钟更新）；传 `start`/`end` 时 `pcu`/`total` 按查询窗口、`v/c`/`veh/h`/`pcu/h` 按范围内最后一个完整间隔，`intervals` 可修改分桶间隔。
 - `intervals` 支持 `Nmin`、`Nm`、`Nh` 或裸分钟数（1 分钟–24 小时，默认 15 分钟，`interval` 为别名）；API 按该间隔返回每个桶的 `veh/h`、`pcu/h` 和 `v/c`，首尾不完整桶按实际 `duration_s` 归一化。
 - `v/c` 四舍五入到 3 位小数。
 - 未配置容量的 cam：API 不返回 `v/c`、`veh/h`、`pcu/h`，启动时输出 `[vc] WARNING missing capacity mapping`。
-- 查询 API 和 webhook 推送都包含 `veh/h`、`pcu/h`、`v/c`；查询 API 按 `intervals` 指定间隔更新，webhook 默认按 15 分钟更新；其他计数更新逻辑不变。
+- 查询 API 和 webhook 推送都包含 `veh/h`、`pcu/h`、`v/c`；不传时间参数和 webhook 均按过去 1 小时滚动窗口每 15 分钟更新；累计 `total`/`counts` 快照逻辑不变。
 
 ## 3. 注意
 

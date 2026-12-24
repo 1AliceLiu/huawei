@@ -1,0 +1,8 @@
+--- logs/2026-12-24/CHG-20261224-170736-worker-unhealthy-003/backup/env.original	2026-12-18 11:13:43.461715739 +0800
++++ docker/.env	2026-12-24 17:33:22.266545814 +0800
+@@ -1,4 +1,4 @@
+-HUAWEI_IMAGE=huawei-traffic:cartype-delay-20261218
++HUAWEI_IMAGE=huawei-traffic:holo-index-r3-20261224
+ INGEST_IMAGE=huawei-ingest:20261218-fresh-only
+ GPU_ID=3
+ GATEWAY_BIND=192.168.1.25

@@ -95,6 +95,26 @@ class CountsPushTests(unittest.TestCase):
         camera = json.loads(self.requests[-1][2])["cameras"][0]
         self.assertEqual((camera["veh/h"], camera["pcu/h"], camera["v/c"]), (4, 4, 0.4))
 
+    def test_publish_default_metrics_use_rolling_past_hour(self):
+        for timestamp, label in [
+            ("2026-12-09T08:00:00.000+00:00", 0),
+            ("2026-12-09T09:30:00.000+00:00", 0),
+            ("2026-12-09T10:10:00.000+00:00", 1),
+            ("2026-12-09T10:15:00.000+00:00", 1),
+        ]:
+            self.store.append("a", [{"class_id": label, "class_name": ("Car", "Truck")[label],
+                                     "crossed_at": timestamp}])
+        pcu = PcuCalculator(
+            camera_sets={"cam-a": "urban"}, coefficients={"urban": {"Car": 1.0, "Truck": 1.5}},
+            capacities={"cam-a": 10}, log=lambda *_: None)
+        publisher = CountsPublisher(
+            self.store, self.publisher.cameras, self.url, threading.Event(), "test-token",
+            pcu_calculator=pcu)
+        self.assertTrue(publisher.publish_once(now="2026-12-09T10:20:00+00:00"))
+        camera = json.loads(self.requests[-1][2])["cameras"][0]
+        self.assertEqual(camera["total"], 4)
+        self.assertEqual((camera["veh/h"], camera["pcu/h"], camera["v/c"]), (2, 3, 0.3))
+
     def test_redirect_is_not_followed_and_not_acknowledged(self):
         self.status = 307
         with self.assertRaises(HTTPError):

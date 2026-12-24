@@ -1,0 +1,399 @@
+diff --git a/dahua_radar.py b/dahua_radar.py
+index bca174e..c477a2c 100644
+--- a/dahua_radar.py
++++ b/dahua_radar.py
+@@ -1,11 +1,14 @@
+ """Store DHNSS event-passthrough messages under the dahua-radar directory."""
+ import base64
+ import binascii
++import bisect
++from collections import OrderedDict
+ from datetime import datetime, timedelta, timezone
+ import json
+ import os
+ from pathlib import Path
+ import re
++import threading
+ from urllib.parse import urlencode
+ 
+ _TIMESTAMP = re.compile(r"^(\d{4})[-/](\d{1,2})[-/](\d{1,2})[ T](\d{1,2}):(\d{2})(?::(\d{2}))?")
+@@ -111,6 +114,11 @@ RADAR_EVENT_TYPE_ALIASES = {
+ }
+ RADAR_EVENT_TYPE_SET = set(RADAR_EVENT_TYPE_ALIASES.values())
+ TZ_LOCAL = timezone(timedelta(hours=8))
++_EVENT_TIME_FIELD_BYTES = re.compile(rb'"eventTime"\s*:\s*"([^"]+)"')
++_INDEX_CACHE_LIMIT = 4
++_holo_index_lock = threading.Lock()
++_holo_event_indexes = OrderedDict()
++_holo_class_indexes = OrderedDict()
+ 
+ 
+ def raw_events_path(root, hour):
+@@ -377,6 +385,100 @@ def holo_classification_path(root, hour_key):
+     return Path(root) / hour_key[:10] / f"holo-classification-{hour_key}.jsonl"
+ 
+ 
++def _holo_hour_entries(root, hour_key):
++    """Incrementally index one holo hour by (event time, byte offset, line length)."""
++    key = (str(root), hour_key)
++    path = holo_events_path(root, hour_key)
++    with _holo_index_lock:
++        index = _holo_event_indexes.get(key)
++        try:
++            stat = path.stat()
++        except OSError:
++            stat = None
++        if stat is None:
++            _holo_event_indexes.pop(key, None)
++            return ()
++        if index is None or index["inode"] != stat.st_ino or stat.st_size < index["offset"]:
++            index = {"inode": stat.st_ino, "offset": 0, "entries": []}
++            _holo_event_indexes[key] = index
++        if stat.st_size > index["offset"]:
++            offset = index["offset"]
++            changed = False
++            try:
++                with path.open("rb") as file:
++                    file.seek(offset)
++                    while True:
++                        raw = file.readline()
++                        if not raw or not raw.endswith(b"\n"):
++                            break
++                        match = _EVENT_TIME_FIELD_BYTES.search(raw[:2048])
++                        if match is None:
++                            match = _EVENT_TIME_FIELD_BYTES.search(raw)
++                        if match is not None:
++                            parsed = parse_timestamp(match.group(1).decode("utf-8", "replace"))
++                            if parsed is not None:
++                                index["entries"].append((parsed, offset, len(raw)))
++                                changed = True
++                        offset += len(raw)
++                index["offset"] = offset
++            except OSError:
++                pass
++            if changed:
++                # Late events may be appended out of order; keep time lookup ordered.
++                index["entries"].sort(key=lambda item: (item[0], item[1]))
++        _holo_event_indexes.move_to_end(key)
++        while len(_holo_event_indexes) > _INDEX_CACHE_LIMIT:
++            _holo_event_indexes.popitem(last=False)
++        return tuple(index["entries"])
++
++
++def _holo_classification_index(root, hour_key):
++    """Incrementally index classification rows for the fields used by the query API."""
++    key = (str(root), hour_key)
++    path = holo_classification_path(root, hour_key)
++    with _holo_index_lock:
++        index = _holo_class_indexes.get(key)
++        try:
++            stat = path.stat()
++        except OSError:
++            stat = None
++        if stat is None:
++            _holo_class_indexes.pop(key, None)
++            return {}
++        if index is None or index["inode"] != stat.st_ino or stat.st_size < index["offset"]:
++            index = {"inode": stat.st_ino, "offset": 0, "index": {}}
++            _holo_class_indexes[key] = index
++        if stat.st_size > index["offset"]:
++            offset = index["offset"]
++            try:
++                with path.open("rb") as file:
++                    file.seek(offset)
++                    while True:
++                        raw = file.readline()
++                        if not raw or not raw.endswith(b"\n"):
++                            break
++                        try:
++                            entry = json.loads(raw.decode("utf-8"))
++                        except (UnicodeDecodeError, ValueError):
++                            entry = None
++                        if isinstance(entry, dict) and entry.get("carTypeReplaced"):
++                            object_index = entry.get("object_index")
++                            if isinstance(object_index, int):
++                                frame_key = classification_frame_key(entry)
++                                index["index"].setdefault(frame_key, {})[object_index] = {
++                                    "carType": entry.get("carType"),
++                                    "originalCarType": entry.get("originalCarType", 0),
++                                }
++                        offset += len(raw)
++                index["offset"] = offset
++            except OSError:
++                pass
++        _holo_class_indexes.move_to_end(key)
++        while len(_holo_class_indexes) > _INDEX_CACHE_LIMIT:
++            _holo_class_indexes.popitem(last=False)
++        return index["index"]
++
++
+ def load_holo_classification(root, hour_key):
+     path = holo_classification_path(root, hour_key)
+     index = {}
+@@ -409,45 +511,66 @@ def query_holo_objects(root, hour=None, event_time=None, start=None, end=None,
+     classification_maps = {}
+     if classification_dir is not None:
+         for hour_key in plan["hours"]:
+-            classification_maps[hour_key] = load_holo_classification(classification_dir, hour_key)
++            classification_maps[hour_key] = _holo_classification_index(
++                classification_dir, hour_key)
+     results = []
+     for hour_key in plan["hours"]:
++        entries = _holo_hour_entries(root, hour_key)
++        if not entries:
++            continue
++        if plan["range"]:
++            start_local = plan["start"].astimezone(TZ_LOCAL).replace(tzinfo=None)
++            end_local = plan["end"].astimezone(TZ_LOCAL).replace(tzinfo=None)
++            low = bisect.bisect_left(entries, (start_local, -1, -1))
++            high = bisect.bisect_left(entries, (end_local, -1, -1))
++            selected = entries[low:high]
++        elif plan["target"] is not None:
++            target = plan["target"]
++            cursor = bisect.bisect_left(entries, (target, -1, -1))
++            selected = []
++            while cursor < len(entries) and entries[cursor][0] == target:
++                selected.append(entries[cursor])
++                cursor += 1
++            selected.sort(key=lambda item: item[1])
++        else:
++            selected = sorted(entries, key=lambda item: item[1])
+         path = holo_events_path(root, hour_key)
+-        if not path.is_file():
++        try:
++            with path.open("rb") as file:
++                for _event_time, offset, length in selected:
++                    file.seek(offset)
++                    raw = file.read(length)
++                    try:
++                        payload = json.loads(raw.decode("utf-8"))
++                    except (UnicodeDecodeError, ValueError):
++                        continue
++                    if payload.get("type") != "holo" or payload.get("name") != "VehicleInOut":
++                        continue
++                    if not _event_matches_time(payload.get("eventTime"), plan):
++                        continue
++                    objects = payload.get("objects")
++                    entries_map = classification_maps.get(hour_key, {}).get(
++                        classification_frame_key(payload), {}) if classification_maps else {}
++                    converted = []
++                    if isinstance(objects, list):
++                        for index, item in enumerate(objects):
++                            if not isinstance(item, dict):
++                                continue
++                            result = holo_object(item)
++                            entry = entries_map.get(index)
++                            if entry and isinstance(entry.get("carType"), str) and entry["carType"]:
++                                result["originalCarType"] = item.get(
++                                    "carType", entry.get("originalCarType", 0))
++                                result["carType"] = entry["carType"]
++                            converted.append(result)
++                    results.append({
++                        "eventTime": payload.get("eventTime", ""),
++                        "deviceId": payload.get("deviceId", ""),
++                        "channel": payload.get("channel", 0),
++                        "objects": converted,
++                    })
++        except OSError:
+             continue
+-        with path.open(encoding="utf-8") as file:
+-            for line in file:
+-                if not line.strip():
+-                    continue
+-                try:
+-                    payload = json.loads(line)
+-                except ValueError:
+-                    continue
+-                if payload.get("type") != "holo" or payload.get("name") != "VehicleInOut":
+-                    continue
+-                if not _event_matches_time(payload.get("eventTime"), plan):
+-                    continue
+-                objects = payload.get("objects")
+-                entries = classification_maps.get(hour_key, {}).get(
+-                    classification_frame_key(payload), {}) if classification_maps else {}
+-                converted = []
+-                if isinstance(objects, list):
+-                    for index, item in enumerate(objects):
+-                        if not isinstance(item, dict):
+-                            continue
+-                        result = holo_object(item)
+-                        entry = entries.get(index)
+-                        if entry and isinstance(entry.get("carType"), str) and entry["carType"]:
+-                            result["originalCarType"] = item.get(
+-                                "carType", entry.get("originalCarType", 0))
+-                            result["carType"] = entry["carType"]
+-                        converted.append(result)
+-                results.append({
+-                    "eventTime": payload.get("eventTime", ""),
+-                    "deviceId": payload.get("deviceId", ""),
+-                    "channel": payload.get("channel", 0),
+-                    "objects": converted,
+-                })
+     if plan["range"]:
+         results.sort(key=lambda item: _time_sort_key(item.get("eventTime")))
+     return results
+diff --git a/docker/compose.yaml b/docker/compose.yaml
+index a17cb59..51937db 100644
+--- a/docker/compose.yaml
++++ b/docker/compose.yaml
+@@ -60,6 +60,10 @@ services:
+         bind: {create_host_path: false}
+     security_opt: [no-new-privileges:true]
+     cap_drop: [ALL]
++    ulimits:
++      nofile:
++        soft: 65536
++        hard: 65536
+     healthcheck:
+       test: [CMD, python3, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5).read()"]
+       interval: 30s
+diff --git a/region_calibration.py b/region_calibration.py
+index 32f93c0..c4d5838 100644
+--- a/region_calibration.py
++++ b/region_calibration.py
+@@ -241,12 +241,15 @@ class CalibrationHandlerMixin:
+     def _calibration_response(self, status, body, content_type="application/json; charset=utf-8"):
+         if not isinstance(body, bytes):
+             body = json.dumps(body, ensure_ascii=False, allow_nan=False).encode("utf-8")
+-        self.send_response(status)
+-        self.send_header("Content-Type", content_type)
+-        self.send_header("Content-Length", str(len(body)))
+-        self.send_header("Cache-Control", "no-store")
+-        self.end_headers()
+-        self.wfile.write(body)
++        try:
++            self.send_response(status)
++            self.send_header("Content-Type", content_type)
++            self.send_header("Content-Length", str(len(body)))
++            self.send_header("Cache-Control", "no-store")
++            self.end_headers()
++            self.wfile.write(body)
++        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
++            pass
+ 
+     def _calibration_index(self, path):
+         match = re.fullmatch(r"/(?:api/calibration|calibrate|calibration-frame|class-roi)/(\d+)", path)
+diff --git a/tests/test_traffic_queries.py b/tests/test_traffic_queries.py
+index 0d090c0..9ff7a75 100644
+--- a/tests/test_traffic_queries.py
++++ b/tests/test_traffic_queries.py
+@@ -290,6 +290,91 @@ class TrafficQueryTests(unittest.TestCase):
+         # carTypeReplaced=False entries must not change output.
+         self.assertEqual(body["events"][1]["objects"][0]["carType"], 4)
+ 
++    def test_holo_index_tails_late_events_and_classifications(self):
++        def holo(event_time, object_id=101):
++            return {
++                "type": "holo", "name": "VehicleInOut", "deviceId": "2653", "channel": 0,
++                "eventTime": event_time, "sequence": 8001, "frameSequence": 8001,
++                "objects": [{"objectId": object_id, "objectType": "Vehicle", "carType": 1,
++                             "bbox": {"left": 1, "top": 2, "right": 3, "bottom": 4}}],
++            }
++
++        hour = "2026-12-17-19"
++        event_path = self.dahua / "2026-12-17" / f"holo-events-{hour}.jsonl"
++        self.write_holo_hour(hour, [
++            holo("2026-12-17 19:00:00.100"),
++            holo("2026-12-17 19:00:02.100"),
++        ])
++        query = urlencode({"start": "2026-12-17T19:00:00+08:00",
++                           "end": "2026-12-17T19:00:03+08:00"})
++        status, body = self.request("/api/traffic/holo-objects?" + query)
++        self.assertEqual((status, body["count"]), (200, 2))
++        self.assertEqual(body["events"][0]["objects"][0]["carType"], 1)
++
++        # Out-of-order late holo frame is visible on the next query.
++        with event_path.open("a", encoding="utf-8") as file:
++            file.write(json.dumps(holo("2026-12-17 19:00:01.100", object_id=102),
++                                  ensure_ascii=False) + "\n")
++        status, body = self.request("/api/traffic/holo-objects?" + query)
++        self.assertEqual((status, body["count"]), (200, 3))
++        self.assertEqual([item["eventTime"] for item in body["events"]],
++                         ["2026-12-17 19:00:00.100", "2026-12-17 19:00:01.100",
++                          "2026-12-17 19:00:02.100"])
++        status, body = self.request(
++            "/api/traffic/holo-objects?event_time=" + quote("2026-12-17 19:00:01"))
++        self.assertEqual((status, body["count"]), (200, 1))
++        self.assertEqual(body["events"][0]["objects"][0]["objectId"], 102)
++
++        # A classification appended after the first query appears on retry and last entry wins.
++        index_path = self.classification / "2026-12-17" / f"holo-classification-{hour}.jsonl"
++        index_path.parent.mkdir(parents=True, exist_ok=True)
++        entry = {"deviceId": "2653", "channel": 0, "eventTime": "2026-12-17 19:00:01.100",
++                 "sequence": 8001, "frameSequence": 8001, "object_index": 0,
++                 "carType": "Taxi", "carTypeReplaced": True, "originalCarType": 1}
++        with index_path.open("a", encoding="utf-8") as file:
++            file.write(json.dumps(entry, ensure_ascii=False) + "\n")
++        status, body = self.request("/api/traffic/holo-objects?" + query)
++        self.assertEqual(status, 200)
++        late = body["events"][1]["objects"][0]
++        self.assertEqual((late["carType"], late["originalCarType"]), ("Taxi", 1))
++        entry["carType"] = "LGV"
++        with index_path.open("a", encoding="utf-8") as file:
++            file.write(json.dumps(entry, ensure_ascii=False) + "\n")
++        status, body = self.request("/api/traffic/holo-objects?" + query)
++        self.assertEqual(body["events"][1]["objects"][0]["carType"], "LGV")
++
++    def test_holo_index_rebuilds_when_hour_file_changes(self):
++        def holo(event_time):
++            return {"type": "holo", "name": "VehicleInOut", "deviceId": "2653", "channel": 0,
++                    "eventTime": event_time, "sequence": 1, "frameSequence": 1,
++                    "objects": [{"objectId": 7, "carType": 1}]}
++
++        hour = "2026-12-17-20"
++        path = self.dahua / "2026-12-17" / f"holo-events-{hour}.jsonl"
++        self.write_holo_hour(hour, [
++            holo("2026-12-17 20:00:00.100"),
++            holo("2026-12-17 20:00:00.400"),
++            holo("2026-12-17 20:00:00.700"),
++        ])
++        status, body = self.request(f"/api/traffic/holo-objects?hour={hour}")
++        self.assertEqual((status, body["count"]), (200, 3))
++
++        # Rewritten/truncated file must invalidate the cached index.
++        self.write_holo_hour(hour, [holo("2026-12-17 20:00:01.100")])
++        status, body = self.request(f"/api/traffic/holo-objects?hour={hour}")
++        self.assertEqual((status, body["count"]), (200, 1))
++        self.assertEqual(body["events"][0]["eventTime"], "2026-12-17 20:00:01.100")
++
++        # File replacement via rename changes the inode and must rebuild too.
++        replacement = path.with_name("replacement.jsonl")
++        replacement.write_text(
++            json.dumps(holo("2026-12-17 20:00:02.100"), ensure_ascii=False) + "\n",
++            encoding="utf-8")
++        replacement.replace(path)
++        status, body = self.request(f"/api/traffic/holo-objects?hour={hour}")
++        self.assertEqual((status, body["count"]), (200, 1))
++        self.assertEqual(body["events"][0]["eventTime"], "2026-12-17 20:00:02.100")
++
+     def test_radar_events_query_three_types_with_exact_fields(self):
+         common = {
+             "eventType": 0, "eventName": "", "plateNumber": "", "plateType": "",
+diff --git a/traffic_api.py b/traffic_api.py
+index da8612d..15fc3eb 100644
+--- a/traffic_api.py
++++ b/traffic_api.py
+@@ -24,6 +24,8 @@ from traffic_count import LineCounter, MultiLineCounter
+ import dahua_radar
+ import radar_image
+ 
++_HOLO_QUERY_SEMAPHORE = threading.BoundedSemaphore(8)
++
+ 
+ def has_counting_geometry(calibration):
+     return bool(calibration and calibration.get("roi") and (
+@@ -617,7 +619,13 @@ class TrafficHandlerMixin:
+             elif url.path == "/api/traffic/radar-events":
+                 body = self._radar_events_get(url)
+             elif url.path == "/api/traffic/holo-objects":
+-                body = self._holo_objects_get(url)
++                if not _HOLO_QUERY_SEMAPHORE.acquire(timeout=5):
++                    status, body = 503, {"error": "查询服务繁忙，请稍后重试"}
++                else:
++                    try:
++                        body = self._holo_objects_get(url)
++                    finally:
++                        _HOLO_QUERY_SEMAPHORE.release()
+             elif self.event_store is None:
+                 status, body = 503, {"error": "车辆事件服务尚未启动"}
+             elif url.path == "/api/traffic/cameras":

@@ -184,7 +184,7 @@ Authorization: Bearer <现有访问凭证>
   `objectId`、`speed`、`objectType`、`subObject`、`lane`、`roadwayNumber`、`sensorType`、`fusionId`、`radarId`、`drivingDirections`、`plateNumber`、`plateColor`、`carColor`、`longitude`、`latitude`、`carType`、`virtualCoilDirection`、`distanceToStop`、`carX`、`carY`、`carAngle`、`objectInVideoLane`、`direction`、`speedX`、`speedY`、`headingAngle`、`bbox`（`left/top/right/bottom`）。
 - 不返回 `stats` 等其他顶层字段；全息流约 300ms/帧、单小时数据量很大且未分页，建议按秒或短时间段查询。
 
-`/api/traffic/lane-flow`、`/api/traffic/radar-events` 和 `/api/traffic/holo-objects` 均与 `cameras/events/counts` 一起由 worker 现有 API 进程提供，worker 只读挂载 `dahua-radar/`；ingest 只负责 `/api/traffic/ingest` 接收、落盘和图片打包。`/api/traffic/counts` 支持 `camera_name=radar1`（lane-flow `deviceId=2653`）返回每车道 `averageSpeed`、`averageLength`、`spaceOccupyRatio`、`jamStateName` 的小时统计 `laneFlow`，支持 `start`/`end` 时间段，并按最近结束的 15 分钟窗口随计数 webhook 推送。
+`/api/traffic/lane-flow`、`/api/traffic/radar-events` 和 `/api/traffic/holo-objects` 均与 `cameras/events/counts` 一起由 worker 现有 API 进程提供，worker 只读挂载 `dahua-radar/`；ingest 只负责 `/api/traffic/ingest` 接收、落盘和图片打包。`/api/traffic/counts` 不传 `start`/`end` 时 `pcu`、`veh/h`、`pcu/h`、`v/c` 以及 `camera_name=radar1` 的 `laneFlow` 每车道 `veh`/`pcu` 都按过去 1 小时滚动窗口（每 15 分钟更新，截至最近已结束的 15 分钟整点）计算并随计数 webhook 推送；`total`/`counts` 仍为累计快照。`radar1`（lane-flow `deviceId=2653`）的 `laneFlow` 还包含 `averageSpeed`、`averageLength`、`spaceOccupyRatio`、`jamStateName`，`pcu` 取同窗口全息车辆分类结果按现有 PCU 规则计算；显式 `start`/`end` 范围查询按查询窗口/间隔计算。
 
 ### 图片自动打包
 

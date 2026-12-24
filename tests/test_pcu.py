@@ -1,6 +1,7 @@
 import unittest
+from datetime import datetime, timedelta, timezone
 
-from pcu import CAMERA_NAMES, PcuCalculator
+from pcu import CAMERA_NAMES, PcuCalculator, rolling_hour_bounds
 
 
 def counts(**values):
@@ -34,6 +35,8 @@ class PcuCalculatorTests(unittest.TestCase):
         self.assertEqual(self.pcu.pcu("2751", counts(MGV=1)), 2)       # signal 1.75
         self.assertEqual(self.pcu.pcu("3150", counts(MGV=1)), 3)       # roundabout 2.8
         self.assertEqual(self.pcu.pcu("2763", counts(MGV=1)), 2)       # urban 2.0
+        self.assertEqual(self.pcu.pcu("radar1", counts(HGV=1)), 3)      # urban 2.5
+        self.assertEqual(self.pcu.set_for("radar1"), "urban")
         self.assertEqual(self.pcu.pcu("2751", counts(Container=1)), 2)  # signal HGV fallback
         self.assertEqual(self.pcu.pcu("3150", counts(Container=1)), 3)  # roundabout HGV fallback
         self.assertEqual(self.pcu.pcu("2763", counts(Container=1)), 3)  # urban tractor unit
@@ -50,6 +53,15 @@ class PcuCalculatorTests(unittest.TestCase):
     def test_round_half_up_not_bankers_rounding(self):
         # 15 * 1.1 = 16.5; Python round(16.5) would be 16.
         self.assertEqual(self.pcu.pcu("3150", counts(Van=15)), 17)
+
+    def test_rolling_hour_bounds_end_at_latest_15m_boundary(self):
+        tz = timezone(timedelta(hours=8))
+        self.assertEqual(
+            rolling_hour_bounds(datetime(2026, 12, 16, 15, 20, tzinfo=tz)),
+            ("2026-12-16T06:15:00.000+00:00", "2026-12-16T07:15:00.000+00:00"))
+        self.assertEqual(
+            rolling_hour_bounds(datetime(2026, 12, 16, 16, 0, tzinfo=tz)),
+            ("2026-12-16T07:00:00.000+00:00", "2026-12-16T08:00:00.000+00:00"))
 
     def test_missing_camera_returns_zero_and_warns_once(self):
         self.assertEqual(self.pcu.pcu("not-configured", counts(**{"Private Car": 10})), 0)

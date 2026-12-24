@@ -1,16 +1,16 @@
 # 车辆与道路事件查询 API 接入说明
 
-更新日期：2026-12-18
+更新日期：2026-12-24
 
-本版新增 `GET /api/traffic/holo-objects` 查询接口，与现有车辆查询 API（`cameras`、`counts`、`events`）共用同一个入口和同一个 Token：
+本说明包含以下查询接口，与现有车辆查询 API（`cameras`、`counts`、`events`）共用同一个入口和同一个 Token：
 
-- `GET /api/traffic/holo-objects`：按小时、按时间段查询全息 `VehicleInOut` 车辆目标流，返回 `objects` 中固定 27 个目标字段；若对象已有确认/继承的车型分类结果，`carType` 替换为分类车型名（字符串）并额外返回 `originalCarType` 原数值。
+- `GET /api/traffic/holo-objects`：按小时、按时间段查询全息 `VehicleInOut` 车辆目标流，返回 `objects` 中固定 27 个目标字段；若对象已有确认/继承的车型分类结果，`carType` 替换为分类车型名（字符串）并额外返回 `originalCarType` 原数值；车型分类替换结果相对原始全息帧约有 **1–2 秒延迟**。
 - `GET /api/traffic/lane-flow`：按小时、按时间段、按车道查询交通流量统计（每车道 9 个字段）。
 - `GET /api/traffic/events`：默认返回超速、交通事故事件，并提供累计及指定时间段的事件数量（不再返回车辆缓行）；传入 `after`/`limit`/`camera_id` 时保留逐车过线分页兼容模式。
 - `GET /api/traffic/radar-events`：按小时、按时间段查询超速、交通事故事件（每事件 27 个字段；已取消车辆缓行）。
 - `GET /api/traffic/counts`：新增 `camera_name` 查询参数；`radar1`（lane-flow `deviceId=2653`）返回每车道小时统计 `laneFlow`，每 15 分钟刷新并随 webhook 推送。
 
-原有 `veh/h`、`pcu/h`、`v/c`、`intervals` 和逐车事件接口保持不变。
+不传 `start`/`end` 时，`pcu`、`veh/h`、`pcu/h`、`v/c`、`laneFlow.veh`、`laneFlow.pcu` 统一按过去 1 小时滚动窗口计算（截至最近一个已结束的 15 分钟整点，每 15 分钟更新）；传 `start`/`end` 时按查询窗口/间隔计算。
 
 ## 1. 接入方式
 
@@ -33,7 +33,7 @@ Authorization: Bearer <单独提供的访问 Token>
 | GET | `/api/traffic/counts` | 视频检测车辆总数、分类数量、流率与饱和度 |
 | GET | `/api/traffic/events` | 超速、交通事故事件及累计数量（指定时间段可查范围累计） |
 | GET | `/api/traffic/lane-flow` | 查询指定小时、指定车道的交通流量统计 |
-| GET | `/api/traffic/radar-events` | 查询指定小时的超速、缓行、交通事故事件 |
+| GET | `/api/traffic/radar-events` | 查询指定小时的超速、交通事故事件 |
 | GET | `/api/traffic/holo-objects` | 查询指定小时/时间段的雷视全息车辆目标流（仅 `objects` 固定字段） |
 
 **数据口径区分：** `counts` 和 `events` 来自本项目视频检测过线数据；`lane-flow`、`radar-events` 和 `holo-objects` 来自大华雷达事件透传数据（`source=DHNSS`）。两套数据来源不同，统计口径不能直接相加或互相替代。
@@ -47,9 +47,9 @@ Authorization: Bearer <单独提供的访问 Token>
 | 超速 | `GET /api/traffic/radar-events?event_type=overspeed` | `trafficOverspeed`（`0x106`） | 超速阈值 **80 km/h**；事件中 `speedUpperLimit=80` |
 | 交通事故 | `GET /api/traffic/radar-events?event_type=accident` | `trafficAccident`（`0x16`） | 设备/雷达识别到交通事故时推送 |
 | 车道流量 | `GET /api/traffic/lane-flow` | `trafficFlowState`（`0x119`） | 按源数据实际车道 `laneN` 动态提供车道流量统计（每车道 9 个字段） |
-| 全息车辆目标流 | `GET /api/traffic/holo-objects` | `type="holo"` / `VehicleInOut` | 雷视一体机实时目标流，设备周期约 300ms/帧；仅返回 `objects` 固定 27 个字段，不含 `stats` |
+| 全息车辆目标流 | `GET /api/traffic/holo-objects` | `type="holo"` / `VehicleInOut` | 雷视一体机实时目标流，设备周期约 300ms/帧；返回 `objects` 目标字段，命中分类结果时 `carType` 替换并附带 `originalCarType`，分类替换结果延迟约 1–2 秒，不含 `stats` |
 
-> 事件查询仅返回设备已触发且提供方已解析的数据；未达到上述规则、设备端规则未启用或提供方未解析的行为不会出现在对应事件查询中。车辆正常行驶若未触发超速/缓行/事故规则，只会体现在 `lane-flow` 汇总统计中，不会生成事件记录。
+> 事件查询仅返回设备已触发且提供方已解析的数据；未达到上述规则、设备端规则未启用或提供方未解析的行为不会出现在对应事件查询中。车辆正常行驶若未触发超速/事故规则，只会体现在 `lane-flow` 汇总统计中，不会生成事件记录。
 
 ## 2. 通用约定
 
@@ -94,7 +94,7 @@ Authorization: Bearer <单独提供的访问 Token>
 - 小时归属优先使用设备事件时间 `event.eventTime`（全息目标流使用顶层 `eventTime`）；缺失或非法时使用服务端 `receivedAt`；两者都无效时使用服务器 UTC 时间。
 - 设备时间按字段原值作为本地壁钟时间（北京时区）解析，不进行 UTC 换算。
 - 时间字符串兼容 `-` 和 `/` 两种日期分隔符，也兼容 `2026-12-16 15:00:00` 与 `2026/12/16 15:00:00`。
-- **晚到事件**会直接追加到其事件时间对应的过去小时文件；因此当前小时或刚刚过去的小时结果可能继续变化，需要稳定结果时请在时间窗口结束后再查询。
+- **晚到事件**会直接追加到其事件时间对应的过去小时文件；因此当前小时或刚刚过去的小时结果可能继续变化，需要稳定结果时请在时间窗口结束后再查询。车型分类替换结果相对原始全息帧约有 **1–2 秒延迟**，查询最近 1–2 秒的数据时可能尚未包含替换结果，建议稍后重查或轮询。
 - 查询的小时数据不存在时返回 `200` 且 `count=0`，不视为错误。
 - 目前只覆盖已按小时归档的数据；更早的整日文件不参与小时查询。
 
@@ -180,12 +180,12 @@ Authorization: Bearer <TOKEN>
 
 | 字段 | 含义 |
 | --- | --- |
-| `cameras[].total` | 指定窗口内累计车辆数，等于各类别 `count` 之和 |
-| `cameras[].pcu` | 指定窗口内整数 PCU，按该摄像头系数集对 `counts` 加权求和；未配置系数时为 0 |
-| `cameras[].veh/h` | 最后一个完整间隔的车辆小时流率 |
-| `cameras[].pcu/h` | 最后一个完整间隔的 PCU 小时流率 |
+| `cameras[].total` | 不传时间参数时为累计车辆数（累计快照保持不变）；传 `start`/`end` 时为窗口内累计车辆数 |
+| `cameras[].pcu` | 不传时间参数时按过去 1 小时滚动窗口（截至最近已结束 15 分钟整点，每 15 分钟更新）内分类车辆数加权求和的整数 PCU；传 `start`/`end` 时为该窗口内整数 PCU；未配置系数时为 0 |
+| `cameras[].veh/h` | 不传时间参数时为过去 1 小时滚动窗口内车辆数（窗口恰 1 小时，等于车辆小时流率）；传 `start`/`end` 时为该范围内最后一个完整间隔的车辆小时流率 |
+| `cameras[].pcu/h` | 不传时间参数时为过去 1 小时滚动窗口内整数 PCU（等价 PCU 小时流率）；传 `start`/`end` 时为该范围内最后一个完整间隔的 PCU 小时流率 |
 | `cameras[].v/c` | `pcu/h / 内部容量`，保留 3 位小数；仅已配置容量的摄像头返回 |
-| `cameras[].intervals[]` | 传 `intervals` 时返回的逐间隔序列 |
+| `cameras[].intervals[]` | 传 `intervals` 时返回的逐间隔序列；不传 `start`/`end` 时在过去 1 小时滚动窗口内分桶，传范围时按查询范围分桶 |
 | `intervals[].start` / `end` | 桶的 UTC 起止时间 |
 | `intervals[].duration_s` / `partial` | 桶实际统计秒数、是否为不完整桶 |
 | `intervals[].total` / `pcu` / `veh/h` / `pcu/h` / `v/c` | 桶内车辆数、PCU、小时流率、负荷度 |
@@ -196,9 +196,9 @@ Authorization: Bearer <TOKEN>
 | `scope` / `window` | `range` 表示范围统计；`window` 回显查询边界 |
 | `generated_at` | 本次响应生成时间（UTC） |
 
-`veh/h`、`pcu/h`、`v/c` 始终按最后一个完整间隔计算，不随查询窗口长度变化；间隔宽度由 `intervals` 指定。未配置容量的摄像头不返回这三个字段。无匹配事件的摄像头仍返回，总数、分类数量和 `pcu` 为 `0`。
+不传 `start`/`end` 时：`total`/`counts` 保持累计快照；`pcu`、`veh/h`、`pcu/h`、`v/c` 统一按过去 1 小时滚动窗口计算（截至最近一个已结束的 15 分钟整点，如 16:20 取 15:15–16:15），每 15 分钟更新。窗口内无事件的摄像头 `pcu`、`veh/h`、`pcu/h`、`v/c` 为 `0`（`v/c` 仅已配置容量的摄像头返回）。
 
-不带 `start`/`end` 时返回累计统计，当前生产 `scope="since_cutover"`、`baseline="2026-12-03T02:19:21+00:00"`；请按 `scope` 区分累计与范围结果。
+传 `start`/`end` 时：`total`/`counts`/`pcu` 按查询范围统计；`veh/h`、`pcu/h`、`v/c` 仍按该范围内最后一个完整间隔计算。未配置容量的摄像头不返回 `veh/h`、`pcu/h`、`v/c`。
 
 ### 5.1 可配置间隔
 
@@ -208,11 +208,11 @@ Authorization: Bearer <TOKEN>
 ```
 
 - 默认 15 分钟；`intervals=5min`、`30m`、`1h` 或裸分钟数均可，范围 1 分钟–24 小时。
-- 不带 `start`/`end` 时，`intervals` 只影响最后一个完整间隔的 `veh/h`、`pcu/h`、`v/c`，`intervals[]` 只返回 1 个桶。
+- 不带 `start`/`end` 时，`intervals` 在过去 1 小时滚动窗口内分桶（默认 15 分钟返回 4 个桶）；camera 顶层 `veh/h`、`pcu/h`、`v/c` 仍是整 1 小时滚动窗口的值。
 - 带 `start`/`end` 时按间隔分桶；15 分钟一天 96 个桶，30 分钟 48 个，1 小时 24 个；空桶也返回，指标为 `0`。
 - 桶按 UTC 时间轴对齐；香港为 UTC+8，整分钟间隔与本地时刻对齐。
 - `veh/h = total × 3600 / duration_s`，`pcu/h` 同理；首尾不完整桶 `partial=true`，按实际 `duration_s` 归一化。
-- camera 顶层的 `veh/h`、`pcu/h`、`v/c` 是最后一个完整间隔的值；`intervals[]` 是区间内逐间隔序列。
+- 传 `start`/`end` 时 camera 顶层的 `veh/h`、`pcu/h`、`v/c` 是范围内最后一个完整间隔的值；`intervals[]` 是区间内逐间隔序列。不传时间参数时顶层是整 1 小时滚动窗口值，`intervals[]` 是该窗口内的细分桶。
 
 示例（每个桶只返回汇总指标；camera 顶层 `counts` 仍是整窗口分类汇总）：
 
@@ -274,13 +274,13 @@ v/c = pcu/h / 内部容量
       "start": "2026-12-16T15:00:00+08:00",
       "end": "2026-12-16T16:00:00+08:00",
       "lanes": {
-        "lane1": {"averageSpeed": 55.0, "averageLength": 9.0,
+        "lane1": {"veh": 4, "pcu": 4, "averageSpeed": 55.0, "averageLength": 9.0,
                   "spaceOccupyRatio": 15.0, "jamStateName": "通畅"},
-        "lane2": {"averageSpeed": 0.0, "averageLength": 0.0,
+        "lane2": {"veh": 0, "pcu": 0, "averageSpeed": 0.0, "averageLength": 0.0,
                   "spaceOccupyRatio": 0.0, "jamStateName": "未知"},
-        "lane3": {"averageSpeed": 0.0, "averageLength": 0.0,
+        "lane3": {"veh": 0, "pcu": 0, "averageSpeed": 0.0, "averageLength": 0.0,
                   "spaceOccupyRatio": 0.0, "jamStateName": "未知"},
-        "lane4": {"averageSpeed": 0.0, "averageLength": 0.0,
+        "lane4": {"veh": 0, "pcu": 0, "averageSpeed": 0.0, "averageLength": 0.0,
                   "spaceOccupyRatio": 0.0, "jamStateName": "未知"}
       }
     }]
@@ -288,9 +288,10 @@ v/c = pcu/h / 内部容量
 }
 ```
 
-- 不带 `start`/`end` 时返回当前香港小时统计，窗口截至最近一个已结束的 15 分钟整点（如 16:20 返回 16:00–16:15），每 15 分钟更新一次；webhook 也按该窗口每 15 分钟推送。
+- 不带 `start`/`end` 时返回**过去 1 小时滚动窗口**，窗口截至最近一个已结束的 15 分钟整点（如 16:20 返回 15:15–16:15），每 15 分钟更新一次；webhook 也按该窗口每 15 分钟推送。
 - 指定 `start`/`end` 时按 `[start,end)` 分小时返回覆盖的每个小时（含空小时），`start`/`end` 为与整点小时或查询范围的重叠窗口。
-- 每车道小时口径：`averageSpeed` 按 `vehicles` 加权平均；`averageLength` 为小时总车长 / 总车辆数（设备 `averageLength` 为车长累计值）；`spaceOccupyRatio` 为样本算术平均；`jamStateName` 取出现次数最多状态，平局按 `拥堵` > `未知` > `通畅`。
+- 每车道小时口径：`veh` 为窗口内该车道 `vehicles` 累计车辆数（整数）；`averageSpeed` 按 `vehicles` 加权平均；`averageLength` 为小时总车长 / 总车辆数（设备 `averageLength` 为车长累计值）；`spaceOccupyRatio` 为样本算术平均；`jamStateName` 取出现次数最多状态，平局按 `拥堵` > `未知` > `通畅`。
+- 每车道 `pcu` 口径：读取同一小时窗口内该车道的全息 `VehicleInOut` 车辆目标（按 `objectId` 去重为一辆车，按 `roadwayNumber`/物理车道映射到 `laneN`），取分类结果替换后的 `carType` 车型（确认/继承分类），按现有 PCU 规则 `Σ(车辆数 × 系数)` 加权并用 `int(total + 0.5)` 四舍五入为整数；`radar1` 使用现有 Urban Standard（Ave）系数集。未分类/无车道车辆不参与 PCU；同一车辆跨帧只计一次。
 
 ## 6. 超速、交通事故事件与累计数量
 
@@ -624,9 +625,27 @@ Authorization: Bearer <TOKEN>
 - 按时间段查询示例（推荐使用秒级/短时间段，数据量较大）：`GET /api/traffic/holo-objects?start=2026-12-17T08:54:47%2B08:00&end=2026-12-17T08:54:50%2B08:00`。
 - `objects` 是完整快照，不是增量；同一目标可能因来源不同在同一帧中出现多条（例如 `sensorType=5` 融合与 `sensorType=2` 视频），如需统计独立目标请自行按 `objectId`/`radarId`/`fusionId` 去重。
 - 车型分类结果来自生产 `classifier` 服务（2653、按设备/通道/序列/对象下标对齐）；未命中、时钟未校准或证据不足的对象保留原始数值 `carType`，不会编造分类值。
+- 车型分类替换结果相对原始全息帧约有 **1–2 秒延迟**（分类服务需等待视频预测确认）；查询当前小时或未封口小时时，晚到的分类替换结果会继续追加，建议对最近 1–2 秒窗口稍后重查或轮询。
+- 分类结果替换时，追踪同一辆车通过 `radar_vhc_id` 和 `camera_vhc_id` 同时定位（对应接口返回的 `radarId` 和 `objectId`）；若 `radar_vhc_id` 为 `0`，则依赖 `camera_vhc_id` 定位并继承同一车辆的分类结果。
 - 全息流约每 300ms 一帧，单小时数据量很大且接口未分页；查询较大的小时或时间段会返回很大的 JSON，建议按秒或短时间段查询。
 - 接口只查询已按小时归档的全息文件（`holo-events-YYYY-MM-DD-HH.jsonl`）；更早未单独归档的数据不在本接口返回。晚到帧会追加到对应小时文件；空小时返回 `200` 且 `count=0`。
 - 设备未上报的字段按类型返回默认值：`0`、`0.0`、`""`、`["","",""]` 或 `{"left":0,"top":0,"right":0,"bottom":0}`。
+
+### 9.1 `objectNum` 与 `objects` 的关系
+
+`objectNum: 45` 表示**这一帧快照**中 `objects` 数组有 45 条目标记录，**不表示**“这一秒记录了 45 个目标”。
+
+以 `eventTime = 2026-12-17 08:54:47.288` 的一帧为例：
+
+- 该 `eventTime` 是一个瞬间帧的时间；全息帧约每 300ms 推送一次，1 秒约 3 帧。
+- `objectNum = 45` 与 `len(objects) = 45` 一致，表示 SDK 在该帧上报了 45 条目标条目。
+- 这 45 条目标条目不等于 45 辆独立目标：
+  - 18 个非零 `objectId`，每个目标同时以 `sensorType=5`（融合）和 `sensorType=2`（视频）各上报一次，共 36 条；
+  - 另有 9 条 `objectId=0`、`sensorType=3` 的纯雷达目标，按不同 `radarId` 区分；
+  - 因此这一帧实际约 **27 个不同目标实例**（18 个视频/融合目标 + 9 个纯雷达目标），不是 45 个。
+- `objects` 是整帧全量快照，不是增量；统计“每秒/每分钟有多少目标”时，需要按帧内唯一目标去重（并结合时间顺序跟踪），不能直接累加每帧的 `objectNum` 或 `objects.length`。
+
+> 本接口响应不包含 `objectNum` 字段；`events[].objects.length` 对应原始帧 `objectNum` 的条目数（正常帧两者一致）。`count` 是帧数，不是目标数。
 
 ## 10. 调用示例
 
@@ -721,6 +740,7 @@ curl --fail-with-body --max-time 30 --get "$BASE/api/traffic/holo-objects" \
 - `counts` 的统计请求与多页 `events` 请求之间没有固定快照保证；对账时使用同一已结束窗口、同一摄像头，待数据稳定后再查询。
 - 当前事件库最早记录为北京时间 2026-12-01 17:20:40；更早窗口的 0 仅表示库中无记录，不代表当时无车辆。
 - `lane-flow` / `radar-events` / `holo-objects` 结果来自小时文件；当前小时或未封口小时可能继续追加晚到事件。
+- `holo-objects` 的车型分类替换结果相对原始全息帧约有 **1–2 秒延迟**；实时轮询时需考虑该延迟，最近 1–2 秒窗口可能稍后才出现替换结果。
 - `holo-objects` 每帧约包含数十个目标、约 300ms 一帧，未分页；时间范围过大时响应体很大，建议按秒或短时间段查询。
 - 1 分钟粒度的 `v/c` 波动较大；持续拥堵判断应使用 15 分钟或更长间隔。
 
@@ -728,7 +748,7 @@ curl --fail-with-body --max-time 30 --get "$BASE/api/traffic/holo-objects" \
 
 服务方配置 webhook 后，会向接收地址 POST 累计车辆数量快照（与 `/api/traffic/counts` 基础结构一致）：
 
-- 不包含 `pcu`；包含 `veh/h`、`pcu/h`、`v/c` 和 `radar1` 的 `laneFlow` 小时统计，默认按 15 分钟更新。
+- 不包含 camera 级 `pcu`；包含 `veh/h`、`pcu/h`、`v/c` 和 `radar1` 的 `laneFlow` 统计（含每车道 `veh`/`pcu`），这些指标统一为过去 1 小时滚动窗口（截至最近已结束的 15 分钟整点），每 15 分钟更新；`total`/`counts` 仍为累计快照。
 - 其他计数变化仍按原逻辑触发推送。
 - 同一 `revision` 可能因 15 分钟指标或 `laneFlow` 更新而重发；接收方在核心计数未变时应接受并覆盖这些字段。
 - 接收方按摄像头保存快照时直接覆盖，不能把累计值再次相加。

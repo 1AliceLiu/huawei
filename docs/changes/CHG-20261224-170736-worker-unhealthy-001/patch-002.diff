@@ -1,0 +1,13 @@
+--- /tmp/opencode/compose.before.edit	2026-12-18 10:07:29.212911868 +0800
++++ docker/compose.yaml	2026-12-24 17:17:56.695775811 +0800
+@@ -60,6 +60,10 @@
+         bind: {create_host_path: false}
+     security_opt: [no-new-privileges:true]
+     cap_drop: [ALL]
++    ulimits:
++      nofile:
++        soft: 65536
++        hard: 65536
+     healthcheck:
+       test: [CMD, python3, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5).read()"]
+       interval: 30s
