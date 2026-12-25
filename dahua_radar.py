@@ -568,12 +568,8 @@ def _holo_lane_class_counts(root, windows, classification_dir=None):
             path = holo_events_path(root, hour_key)
             if not path.is_file():
                 continue
-            try:
-                classification = (load_holo_classification(
-                    classification_dir, hour_key, window["start"], window["end"])
-                    if classification_dir is not None else {})
-            except OSError:
-                classification = {}
+            classification = (_holo_classification_index(classification_dir, hour_key)
+                              if classification_dir is not None else {})
             with path.open(encoding="utf-8") as file:
                 for line in file:
                     if not line.strip():
@@ -606,7 +602,7 @@ def _holo_lane_class_counts(root, windows, classification_dir=None):
                             continue
                         entry = entries.get(index)
                         class_name = None
-                        if (isinstance(entry, dict) and entry.get("carTypeReplaced")
+                        if (isinstance(entry, dict)
                                 and isinstance(entry.get("carType"), str) and entry["carType"]):
                             class_name = entry["carType"]
                         elif isinstance(item.get("carType"), str) and item["carType"]:
@@ -623,7 +619,7 @@ def _holo_lane_class_counts(root, windows, classification_dir=None):
                         lane = _holo_lane_number(item)
                         entry = entries.get(index)
                         class_name = None
-                        if (isinstance(entry, dict) and entry.get("carTypeReplaced")
+                        if (isinstance(entry, dict)
                                 and isinstance(entry.get("carType"), str) and entry["carType"]):
                             class_name = entry["carType"]
                         elif isinstance(item.get("carType"), str) and item["carType"]:

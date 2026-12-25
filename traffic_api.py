@@ -25,6 +25,8 @@ import dahua_radar
 import radar_image
 
 _HOLO_QUERY_SEMAPHORE = threading.BoundedSemaphore(8)
+_LANE_FLOW_CACHE = {}
+_LANE_FLOW_CACHE_LOCK = threading.Lock()
 
 
 def has_counting_geometry(calibration):
@@ -512,6 +514,29 @@ class TrafficHandlerMixin:
                 interval.pop("counts", None)
             camera["intervals"] = intervals
 
+    def _lane_flow_summaries(self, start=None, end=None, now=None, ensure_devices=()):
+        if start is not None or end is not None or now is None:
+            return dahua_radar.lane_flow_summaries(
+                self.dahua_folder, start=start, end=end, now=now,
+                ensure_devices=ensure_devices,
+                classification_dir=self.radar_classification_dir,
+                pcu_calculator=self.pcu_calculator)
+        cutoff = int(now.timestamp()) // 900
+        key = (str(self.dahua_folder), str(self.radar_classification_dir), cutoff,
+               tuple(sorted(str(item) for item in ensure_devices)), id(self.pcu_calculator))
+        with _LANE_FLOW_CACHE_LOCK:
+            cached = _LANE_FLOW_CACHE.get(key)
+            if cached is not None:
+                return cached
+            summaries = dahua_radar.lane_flow_summaries(
+                self.dahua_folder, now=now, ensure_devices=ensure_devices,
+                classification_dir=self.radar_classification_dir,
+                pcu_calculator=self.pcu_calculator)
+            _LANE_FLOW_CACHE[key] = summaries
+            while len(_LANE_FLOW_CACHE) > 4:
+                _LANE_FLOW_CACHE.pop(next(iter(_LANE_FLOW_CACHE)))
+            return summaries
+
     def _lane_flow_get(self, url):
         query = parse_qs(url.query, keep_blank_values=True, max_num_fields=10)
         if (set(query) - {"hour", "lane", "event_time", "start", "end"}
@@ -732,14 +757,11 @@ class TrafficHandlerMixin:
                     device_id = dahua_radar.lane_flow_device_for_camera_name(camera_name)
                     if device_id is not None:
                         ensure_devices.append(device_id)
-                summaries = dahua_radar.lane_flow_summaries(
-                    self.dahua_folder,
+                summaries = self._lane_flow_summaries(
                     start=bounds[0] if bounds else None,
                     end=bounds[1] if bounds else None,
                     now=rolling_now,
-                    ensure_devices=ensure_devices,
-                    classification_dir=self.radar_classification_dir,
-                    pcu_calculator=self.pcu_calculator)
+                    ensure_devices=ensure_devices)
                 all_cameras, lane_mapping = dahua_radar.merge_lane_flow_cameras(
                     [(c.camera_id, c.name) for c in self.traffic_cameras], summaries)
                 cameras = [
