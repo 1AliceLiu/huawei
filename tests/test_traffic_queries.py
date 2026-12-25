@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 import http.client
 import json
 from pathlib import Path
@@ -6,6 +7,7 @@ import unittest
 from unittest.mock import patch
 from urllib.parse import quote, urlencode
 
+import dahua_radar
 from dahua_radar import HOLO_OBJECT_FIELDS, LANE_FLOW_FIELDS, RADAR_EVENT_FIELDS
 from realtime_web import MJPEGHandler, serve
 
@@ -313,6 +315,113 @@ class TrafficQueryTests(unittest.TestCase):
         self.assertEqual(len(untouched), 27)
         # carTypeReplaced=False entries must not change output.
         self.assertEqual(body["events"][1]["objects"][0]["carType"], 4)
+
+    def test_holo_index_tails_late_events_and_classifications(self):
+        def holo(event_time, object_id=101):
+            return {
+                "type": "holo", "name": "VehicleInOut", "deviceId": "2653", "channel": 0,
+                "eventTime": event_time, "sequence": 8001, "frameSequence": 8001,
+                "objects": [{"objectId": object_id, "objectType": "Vehicle", "carType": 1,
+                             "bbox": {"left": 1, "top": 2, "right": 3, "bottom": 4}}],
+            }
+
+        hour = "2026-12-17-19"
+        event_path = self.dahua / "2026-12-17" / f"holo-events-{hour}.jsonl"
+        self.write_holo_hour(hour, [
+            holo("2026-12-17 19:00:00.100"),
+            holo("2026-12-17 19:00:02.100"),
+        ])
+        query = urlencode({"start": "2026-12-17T19:00:00+08:00",
+                           "end": "2026-12-17T19:00:03+08:00"})
+        status, body = self.request("/api/traffic/holo-objects?" + query)
+        self.assertEqual((status, body["count"]), (200, 2))
+        self.assertEqual(body["events"][0]["objects"][0]["carType"], 1)
+
+        # Out-of-order late holo frame is visible on the next query.
+        with event_path.open("a", encoding="utf-8") as file:
+            file.write(json.dumps(holo("2026-12-17 19:00:01.100", object_id=102),
+                                  ensure_ascii=False) + "\n")
+        status, body = self.request("/api/traffic/holo-objects?" + query)
+        self.assertEqual((status, body["count"]), (200, 3))
+        self.assertEqual([item["eventTime"] for item in body["events"]],
+                         ["2026-12-17 19:00:00.100", "2026-12-17 19:00:01.100",
+                          "2026-12-17 19:00:02.100"])
+        status, body = self.request(
+            "/api/traffic/holo-objects?event_time=" + quote("2026-12-17 19:00:01"))
+        self.assertEqual((status, body["count"]), (200, 1))
+        self.assertEqual(body["events"][0]["objects"][0]["objectId"], 102)
+
+        # A classification appended after the first query appears on retry and last entry wins.
+        index_path = self.classification / "2026-12-17" / f"holo-classification-{hour}.jsonl"
+        index_path.parent.mkdir(parents=True, exist_ok=True)
+        entry = {"deviceId": "2653", "channel": 0, "eventTime": "2026-12-17 19:00:01.100",
+                 "sequence": 8001, "frameSequence": 8001, "object_index": 0,
+                 "carType": "Taxi", "carTypeReplaced": True, "originalCarType": 1}
+        with index_path.open("a", encoding="utf-8") as file:
+            file.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        status, body = self.request("/api/traffic/holo-objects?" + query)
+        self.assertEqual(status, 200)
+        late = body["events"][1]["objects"][0]
+        self.assertEqual((late["carType"], late["originalCarType"]), ("Taxi", 1))
+        entry["carType"] = "LGV"
+        with index_path.open("a", encoding="utf-8") as file:
+            file.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        status, body = self.request("/api/traffic/holo-objects?" + query)
+        self.assertEqual(body["events"][1]["objects"][0]["carType"], "LGV")
+
+    def test_holo_index_rebuilds_when_hour_file_changes(self):
+        def holo(event_time):
+            return {"type": "holo", "name": "VehicleInOut", "deviceId": "2653", "channel": 0,
+                    "eventTime": event_time, "sequence": 1, "frameSequence": 1,
+                    "objects": [{"objectId": 7, "carType": 1}]}
+
+        hour = "2026-12-17-20"
+        path = self.dahua / "2026-12-17" / f"holo-events-{hour}.jsonl"
+        self.write_holo_hour(hour, [
+            holo("2026-12-17 20:00:00.100"),
+            holo("2026-12-17 20:00:00.400"),
+            holo("2026-12-17 20:00:00.700"),
+        ])
+        status, body = self.request(f"/api/traffic/holo-objects?hour={hour}")
+        self.assertEqual((status, body["count"]), (200, 3))
+
+        # Rewritten/truncated file must invalidate the cached index.
+        self.write_holo_hour(hour, [holo("2026-12-17 20:00:01.100")])
+        status, body = self.request(f"/api/traffic/holo-objects?hour={hour}")
+        self.assertEqual((status, body["count"]), (200, 1))
+        self.assertEqual(body["events"][0]["eventTime"], "2026-12-17 20:00:01.100")
+
+        # File replacement via rename changes the inode and must rebuild too.
+        replacement = path.with_name("replacement.jsonl")
+        replacement.write_text(
+            json.dumps(holo("2026-12-17 20:00:02.100"), ensure_ascii=False) + "\n",
+            encoding="utf-8")
+        replacement.replace(path)
+        status, body = self.request(f"/api/traffic/holo-objects?hour={hour}")
+        self.assertEqual((status, body["count"]), (200, 1))
+        self.assertEqual(body["events"][0]["eventTime"], "2026-12-17 20:00:02.100")
+
+    def test_holo_index_concurrent_queries_are_isolated_and_consistent(self):
+        rows = {}
+        for hour, minute in (("2026-12-17-21", 0), ("2026-12-17-22", 0)):
+            records = []
+            for second in range(5):
+                records.append({
+                    "type": "holo", "name": "VehicleInOut", "deviceId": "2653",
+                    "channel": 0, "eventTime": f"2026-12-17 {hour[-2:]}:{minute:02d}:{second:02d}.100",
+                    "sequence": second, "frameSequence": second,
+                    "objects": [{"objectId": second, "carType": 1}]})
+            self.write_holo_hour(hour, records)
+            rows[hour] = 5
+
+        def call(hour):
+            return len(dahua_radar.query_holo_objects(
+                self.dahua, hour=hour, classification_dir=self.classification))
+
+        jobs = [hour for hour in rows for _ in range(8)]
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            counts = list(pool.map(call, jobs))
+        self.assertEqual(counts, [rows[hour] for hour in jobs])
 
     def test_radar_events_query_two_types_with_exact_fields_and_totals(self):
         common = {

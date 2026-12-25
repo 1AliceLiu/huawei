@@ -24,6 +24,8 @@ from traffic_count import LineCounter, MultiLineCounter
 import dahua_radar
 import radar_image
 
+_HOLO_QUERY_SEMAPHORE = threading.BoundedSemaphore(8)
+
 
 def has_counting_geometry(calibration):
     return bool(calibration and calibration.get("roi") and (
@@ -673,7 +675,13 @@ class TrafficHandlerMixin:
             elif url.path == "/api/traffic/radar-events":
                 body = self._radar_events_get(url)
             elif url.path == "/api/traffic/holo-objects":
-                body = self._holo_objects_get(url)
+                if not _HOLO_QUERY_SEMAPHORE.acquire(timeout=5):
+                    status, body = 503, {"error": "查询服务繁忙，请稍后重试"}
+                else:
+                    try:
+                        body = self._holo_objects_get(url)
+                    finally:
+                        _HOLO_QUERY_SEMAPHORE.release()
             elif url.path == "/api/traffic/events":
                 query = parse_qs(url.query, keep_blank_values=True, max_num_fields=7)
                 if any(len(v) != 1 for v in query.values()):
