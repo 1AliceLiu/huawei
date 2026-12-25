@@ -6,6 +6,7 @@ import binascii
 from datetime import datetime, timedelta, timezone
 import json
 import math
+import mmap
 import os
 from pathlib import Path
 import re
@@ -117,7 +118,23 @@ LANE_FLOW_CAMERA_NAMES = {"2653": "radar1"}
 _JAM_PRIORITY = {"通畅": 0, "未知": 1, "拥堵": 2}
 _EVENT_TIME_FIELD = re.compile(r'"eventTime"\s*:\s*"([^"]+)"')
 _EVENT_TIME_FIELD_BYTES = re.compile(rb'"eventTime"\s*:\s*"([^"]+)"')
-_INDEX_CACHE_LIMIT = 4
+_HOLO_EVENT_INDEX_LIMIT = 32
+_HOLO_CLASS_INDEX_LIMIT = 32
+# Fast paths for the compact JSON written by the ingest and classifier services;
+# any line that does not match the canonical layout falls back to json.loads.
+_HOLO_HEADER_FAST = re.compile(
+    rb'^\{"type":"holo","source":"(?:[^"\\]|\\.)*","deviceId":"([^"\\]*)","channel":(-?\d+),'
+    rb'.*?"name":"VehicleInOut".*?"eventTime":"([^"\\]*)","sequence":(\d+),"frameSequence":(\d+),"objectNum":(\d+)')
+_HOLO_OBJECT_FAST = re.compile(
+    rb'\{"objectId":(-?\d+),"speed":[-0-9.eE+]+,"objectType":"((?:[^"\\]|\\.)*)","subObject":-?\d+,'
+    rb'"lane":(-?\d+),"roadwayNumber":(-?\d+),"sensorType":-?\d+,"fusionId":-?\d+,"radarId":(-?\d+),'
+    rb'"drivingDirections":\[[^\]]*\],"plateNumber":"(?:[^"\\]|\\.)*","plateColor":"(?:[^"\\]|\\.)*",'
+    rb'"carColor":"(?:[^"\\]|\\.)*","longitude":[-0-9.eE+]+,"latitude":[-0-9.eE+]+,'
+    rb'"carType":(?:"((?:[^"\\]|\\.)*)"|(-?\d+))(?:,|\})')
+_CLASSIFICATION_FAST = re.compile(
+    rb'^\{"deviceId":"([^"\\]*)","channel":(-?\d+),"eventTime":"([^"\\]*)",'
+    rb'"sequence":(\d+),"frameSequence":(\d+),"object_index":(\d+),.*?'
+    rb'"originalCarType":(-?\d+),"carType":"((?:[^"\\]|\\.)*)","carTypeReplaced":(true|false)')
 _holo_index_lock = threading.Lock()
 _holo_index_locks = {}
 _holo_event_indexes = OrderedDict()
@@ -131,6 +148,53 @@ def _hour_lock(kind, key):
             lock = threading.Lock()
             _holo_index_locks[(kind, key)] = lock
         return lock
+
+
+def _fast_holo_payload(raw):
+    header = _HOLO_HEADER_FAST.match(raw)
+    if header is None:
+        return None
+    if b"\\" in header.group(1) or b"\\" in header.group(3):
+        return None
+    expected = int(header.group(6))
+    rows = _HOLO_OBJECT_FAST.findall(raw)
+    if len(rows) != expected:
+        return None
+    objects = []
+    try:
+        for oid, object_type, lane, road, radar_id, car_string, car_number in rows:
+            if b"\\" in object_type or (car_string and b"\\" in car_string):
+                return None
+            source_class = None
+            if car_string:
+                source_class = car_string.decode("utf-8")
+            elif car_number:
+                int(car_number)
+            objects.append((int(oid), object_type.decode("utf-8"),
+                            _holo_lane_numbers(int(road), int(lane)),
+                            int(radar_id), source_class))
+        return (header.group(1).decode("utf-8"), int(header.group(2)),
+                header.group(3).decode("utf-8"), int(header.group(5)), objects)
+    except (UnicodeDecodeError, ValueError):
+        return None
+
+
+def _fast_classification_row(raw):
+    match = _CLASSIFICATION_FAST.match(raw)
+    if match is None:
+        return None
+    if match.group(9) != b"true":
+        return ()
+    if b"\\" in match.group(8):
+        return None
+    try:
+        frame_key = (match.group(1).decode("utf-8"), int(match.group(2)),
+                     match.group(5).decode("ascii"), match.group(3).decode("utf-8"))
+        return (frame_key, int(match.group(6)),
+                {"carType": match.group(8).decode("utf-8"),
+                 "originalCarType": int(match.group(7))})
+    except (UnicodeDecodeError, ValueError):
+        return None
 
 
 def lane_flow_lane_number(key):
@@ -331,29 +395,50 @@ def _load_radar_file_events(path):
         if cached is not None and cached[0] == signature:
             return cached[1]
     records = []
-    with path.open(encoding="utf-8") as file:
-        for line in file:
-            if "trafficOverspeed" not in line and "trafficAccident" not in line:
-                continue
-            if not line.strip():
-                continue
-            try:
-                payload = json.loads(line)
-            except ValueError:
-                continue
-            event_type_string = payload.get("eventTypeString")
-            if event_type_string not in RADAR_EVENT_TYPE_SET:
-                continue
-            event = payload.get("event")
-            if not isinstance(event, dict):
-                continue
-            records.append((
-                event_type_string,
-                payload.get("eventName", ""),
-                {field: event.get(field, default) for field, default in RADAR_EVENT_FIELDS},
-                payload.get("sha256"),
-                payload.get("imageFile"),
-            ))
+    if stat.st_size > 0:
+        try:
+            with path.open("rb") as file, mmap.mmap(file.fileno(), 0,
+                                                    access=mmap.ACCESS_READ) as data:
+                size = len(data)
+                cursor = 0
+                while cursor < size:
+                    first = data.find(b"trafficOverspeed", cursor)
+                    second = data.find(b"trafficAccident", cursor)
+                    if first == -1:
+                        hit = second
+                    elif second == -1:
+                        hit = first
+                    else:
+                        hit = min(first, second)
+                    if hit == -1:
+                        break
+                    start = data.rfind(b"\n", 0, hit) + 1
+                    end = data.find(b"\n", hit)
+                    if end == -1:
+                        end = size
+                    raw = data[start:end]
+                    cursor = end + 1
+                    if not raw.strip():
+                        continue
+                    try:
+                        payload = json.loads(raw)
+                    except ValueError:
+                        continue
+                    event_type_string = payload.get("eventTypeString")
+                    if event_type_string not in RADAR_EVENT_TYPE_SET:
+                        continue
+                    event = payload.get("event")
+                    if not isinstance(event, dict):
+                        continue
+                    records.append((
+                        event_type_string,
+                        payload.get("eventName", ""),
+                        {field: event.get(field, default) for field, default in RADAR_EVENT_FIELDS},
+                        payload.get("sha256"),
+                        payload.get("imageFile"),
+                    ))
+        except OSError:
+            pass
     with _RADAR_FILE_CACHE_LOCK:
         _RADAR_FILE_CACHE[key] = (signature, records)
     return records
@@ -539,17 +624,19 @@ def _lane_flow_summary(items, pcu=0):
             "jamStateName": jam_state}
 
 
-def _holo_lane_number(item):
-    road = item.get("roadwayNumber")
-    if isinstance(road, int) and not isinstance(road, bool) and road > 0:
+def _holo_lane_numbers(road, lane):
+    if type(road) is int and road > 0:
         return road
-    lane = item.get("lane")
-    if isinstance(lane, int) and not isinstance(lane, bool) and lane != 255:
+    if type(lane) is int and lane != 255:
         if lane == 0:
             return 1
         if lane > 0:
             return lane
     return None
+
+
+def _holo_lane_number(item):
+    return _holo_lane_numbers(item.get("roadwayNumber"), item.get("lane"))
 
 
 def _holo_lane_class_counts(root, windows, classification_dir=None):
@@ -563,86 +650,107 @@ def _holo_lane_class_counts(root, windows, classification_dir=None):
         while cursor < window["end"]:
             source_hours.append(cursor.strftime("%Y-%m-%d-%H"))
             cursor += timedelta(hours=1)
+        start_local = window["start"].astimezone(TZ_LOCAL).replace(tzinfo=None)
+        end_local = window["end"].astimezone(TZ_LOCAL).replace(tzinfo=None)
         tracks = {}
         for hour_key in source_hours:
             path = holo_events_path(root, hour_key)
             if not path.is_file():
                 continue
+            entries_index = _holo_hour_entries(root, hour_key)
+            low = bisect.bisect_left(entries_index, (start_local, -1, -1))
+            high = bisect.bisect_left(entries_index, (end_local, -1, -1))
+            if low >= high:
+                continue
             classification = (_holo_classification_index(classification_dir, hour_key)
                               if classification_dir is not None else {})
-            with path.open(encoding="utf-8") as file:
-                for line in file:
-                    if not line.strip():
-                        continue
-                    match = _EVENT_TIME_FIELD.search(line[:2048])
-                    if match:
-                        quick = parse_timestamp(match.group(1))
-                        if quick is not None:
-                            quick = quick.replace(tzinfo=TZ_LOCAL)
-                            if not window["start"] <= quick < window["end"]:
-                                continue
-                    try:
-                        payload = json.loads(line)
-                    except ValueError:
-                        continue
-                    if payload.get("type") != "holo" or payload.get("name") != "VehicleInOut":
-                        continue
-                    parsed = parse_timestamp(payload.get("eventTime"))
+            try:
+                file = path.open("rb")
+            except OSError:
+                continue
+            with file:
+                for _short_time, offset, length in entries_index[low:high]:
+                    file.seek(offset)
+                    raw = file.read(length)
+                    fast = _fast_holo_payload(raw)
+                    if fast is not None:
+                        device_id, channel, event_time, frame_sequence, objects = fast
+                        frame_key = (device_id, channel, str(frame_sequence), event_time)
+                        parsed = parse_timestamp(event_time)
+                    else:
+                        try:
+                            payload = json.loads(raw.decode("utf-8"))
+                        except (UnicodeDecodeError, ValueError):
+                            continue
+                        if payload.get("type") != "holo" or payload.get("name") != "VehicleInOut":
+                            continue
+                        device_id = str(payload.get("deviceId", ""))
+                        frame_key = classification_frame_key(payload)
+                        parsed = parse_timestamp(payload.get("eventTime"))
+                        raw_objects = payload.get("objects")
+                        objects = None
+                        if isinstance(raw_objects, list):
+                            objects = []
+                            for item in raw_objects:
+                                if not isinstance(item, dict):
+                                    objects.append(None)
+                                    continue
+                                car_type = item.get("carType")
+                                objects.append((
+                                    item.get("objectId"), item.get("objectType"),
+                                    _holo_lane_number(item), item.get("radarId"),
+                                    car_type if isinstance(car_type, str) and car_type else None))
                     if parsed is None or parsed.strftime("%Y-%m-%d-%H") != hour_key:
                         continue
                     if not window["start"] <= parsed.replace(tzinfo=TZ_LOCAL) < window["end"]:
                         continue
-                    objects = payload.get("objects")
-                    if not isinstance(objects, list):
+                    if objects is None or not device_id:
                         continue
-                    entries = classification.get(classification_frame_key(payload), {})
+                    entries = classification.get(frame_key, {}) if classification else {}
                     radar_classes = {}
                     for index, item in enumerate(objects):
-                        if not isinstance(item, dict) or item.get("objectType") != "Vehicle":
+                        if item is None or item[1] != "Vehicle":
                             continue
                         entry = entries.get(index)
                         class_name = None
                         if (isinstance(entry, dict)
                                 and isinstance(entry.get("carType"), str) and entry["carType"]):
                             class_name = entry["carType"]
-                        elif isinstance(item.get("carType"), str) and item["carType"]:
-                            class_name = item["carType"]
-                        if class_name and not item.get("objectId") and item.get("radarId"):
-                            radar_classes[item["radarId"]] = class_name
+                        elif item[4]:
+                            class_name = item[4]
+                        if class_name and not item[0] and item[3]:
+                            radar_classes[item[3]] = class_name
                     frame_tracks = {}
                     for index, item in enumerate(objects):
-                        if not isinstance(item, dict) or item.get("objectType") != "Vehicle":
+                        if item is None or item[1] != "Vehicle":
                             continue
-                        oid = item.get("objectId")
+                        oid = item[0]
                         if not isinstance(oid, int) or isinstance(oid, bool) or oid <= 0:
                             continue
-                        lane = _holo_lane_number(item)
                         entry = entries.get(index)
                         class_name = None
                         if (isinstance(entry, dict)
                                 and isinstance(entry.get("carType"), str) and entry["carType"]):
                             class_name = entry["carType"]
-                        elif isinstance(item.get("carType"), str) and item["carType"]:
-                            class_name = item["carType"]
-                        if class_name is None and item.get("radarId") in radar_classes:
-                            class_name = radar_classes[item["radarId"]]
-                        device_id = str(payload.get("deviceId", ""))
-                        if not device_id:
-                            continue
-                        record = frame_tracks.setdefault(
-                            (device_id, oid), {"lane": None, "class": None})
-                        if lane is not None and record["lane"] is None:
-                            record["lane"] = lane
-                        if class_name and record["class"] is None:
-                            record["class"] = class_name
-                    for (device_id, oid), record in frame_tracks.items():
-                        device_tracks = tracks.setdefault(device_id, {})
-                        track = device_tracks.setdefault(
-                            oid, {"lanes": Counter(), "classes": Counter()})
-                        if record["lane"] is not None:
-                            track["lanes"][record["lane"]] += 1
-                        if record["class"]:
-                            track["classes"][record["class"]] += 1
+                        elif item[4]:
+                            class_name = item[4]
+                        if class_name is None and item[3] in radar_classes:
+                            class_name = radar_classes[item[3]]
+                        record = frame_tracks.setdefault((device_id, oid), [None, None])
+                        if item[2] is not None and record[0] is None:
+                            record[0] = item[2]
+                        if class_name and record[1] is None:
+                            record[1] = class_name
+                    for (device_key, oid), record in frame_tracks.items():
+                        device_tracks = tracks.setdefault(device_key, {})
+                        track = device_tracks.get(oid)
+                        if track is None:
+                            track = {"lanes": Counter(), "classes": Counter()}
+                            device_tracks[oid] = track
+                        if record[0] is not None:
+                            track["lanes"][record[0]] += 1
+                        if record[1]:
+                            track["classes"][record[1]] += 1
         for device_id, device_tracks in tracks.items():
             window_result = result.setdefault(device_id, {}).setdefault(window_index, {})
             for track in device_tracks.values():
@@ -849,7 +957,7 @@ def _holo_hour_entries(root, hour_key):
         with _holo_index_lock:
             _holo_event_indexes[key] = index
             _holo_event_indexes.move_to_end(key)
-            while len(_holo_event_indexes) > _INDEX_CACHE_LIMIT:
+            while len(_holo_event_indexes) > _HOLO_EVENT_INDEX_LIMIT:
                 _holo_event_indexes.popitem(last=False)
         return tuple(index["entries"])
 
@@ -883,18 +991,23 @@ def _holo_classification_index(root, hour_key):
                         raw = file.readline()
                         if not raw or not raw.endswith(b"\n"):
                             break
-                        try:
-                            entry = json.loads(raw.decode("utf-8"))
-                        except (UnicodeDecodeError, ValueError):
-                            entry = None
-                        if isinstance(entry, dict) and entry.get("carTypeReplaced"):
-                            object_index = entry.get("object_index")
-                            if isinstance(object_index, int):
-                                frame_key = classification_frame_key(entry)
-                                index["index"].setdefault(frame_key, {})[object_index] = {
-                                    "carType": entry.get("carType"),
-                                    "originalCarType": entry.get("originalCarType", 0),
-                                }
+                        fast = _fast_classification_row(raw)
+                        if fast is None:
+                            try:
+                                entry = json.loads(raw.decode("utf-8"))
+                            except (UnicodeDecodeError, ValueError):
+                                entry = None
+                            if isinstance(entry, dict) and entry.get("carTypeReplaced"):
+                                object_index = entry.get("object_index")
+                                if isinstance(object_index, int):
+                                    frame_key = classification_frame_key(entry)
+                                    index["index"].setdefault(frame_key, {})[object_index] = {
+                                        "carType": entry.get("carType"),
+                                        "originalCarType": entry.get("originalCarType", 0),
+                                    }
+                        elif fast:
+                            frame_key, object_index, row = fast
+                            index["index"].setdefault(frame_key, {})[object_index] = row
                         offset += len(raw)
                 index["offset"] = offset
             except OSError:
@@ -902,7 +1015,7 @@ def _holo_classification_index(root, hour_key):
         with _holo_index_lock:
             _holo_class_indexes[key] = index
             _holo_class_indexes.move_to_end(key)
-            while len(_holo_class_indexes) > _INDEX_CACHE_LIMIT:
+            while len(_holo_class_indexes) > _HOLO_CLASS_INDEX_LIMIT:
                 _holo_class_indexes.popitem(last=False)
         return index["index"]
 

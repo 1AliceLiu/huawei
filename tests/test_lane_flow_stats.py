@@ -240,6 +240,41 @@ class LaneFlowSummaryTests(unittest.TestCase):
         self.assertEqual((hour["lanes"]["lane1"]["veh"], hour["lanes"]["lane1"]["pcu"]),
                          (4, 5))
 
+    def test_fast_holo_parsers_match_canonical_records_and_fall_back(self):
+        payload = {
+            "type": "holo", "source": "DHNSS", "deviceId": "2653", "channel": 0,
+            "name": "VehicleInOut", "eventTime": "2026-12-17 19:00:00.100",
+            "sequence": 77, "frameSequence": 77, "objectNum": 1,
+            "objects": [{
+                "objectId": 101, "speed": 2, "objectType": "Vehicle", "subObject": 0,
+                "lane": 0, "roadwayNumber": 2, "sensorType": 5, "fusionId": 9,
+                "radarId": 0, "drivingDirections": ["", "", ""], "plateNumber": "",
+                "plateColor": "", "carColor": "", "longitude": 114.0, "latitude": 22.5,
+                "carType": 1, "bbox": {"left": 0, "top": 0, "right": 0, "bottom": 0},
+            }],
+        }
+        raw = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
+        parsed = dahua_radar._fast_holo_payload(raw)
+        self.assertIsNotNone(parsed)
+        device_id, channel, event_time, frame_sequence, objects = parsed
+        self.assertEqual((device_id, channel, event_time, frame_sequence),
+                         ("2653", 0, "2026-12-17 19:00:00.100", 77))
+        self.assertEqual(objects, [(101, "Vehicle", 2, 0, None)])
+
+        legacy = json.dumps({"type": "holo", "name": "VehicleInOut", "deviceId": "2653",
+                             "eventTime": "2026-12-17 19:00:00.100", "objects": []}).encode()
+        self.assertIsNone(dahua_radar._fast_holo_payload(legacy))
+
+        entry = {
+            "deviceId": "2653", "channel": 0, "eventTime": "2026-12-17 19:00:00.100",
+            "sequence": 77, "frameSequence": 77, "object_index": 0, "objectId": 101,
+            "originalCarType": 1, "carType": "Taxi", "carTypeReplaced": True,
+        }
+        raw = (json.dumps(entry, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
+        self.assertEqual(dahua_radar._fast_classification_row(raw),
+                         (("2653", 0, "77", "2026-12-17 19:00:00.100"), 0,
+                          {"carType": "Taxi", "originalCarType": 1}))
+
     def test_lane_flow_query_by_camera_name_and_range(self):
         classification = Path(self.folder.name) / "radar_classification"
         write_pcu_fixture(self.root, classification)
