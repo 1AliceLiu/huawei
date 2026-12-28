@@ -45,3 +45,6 @@ dahua-radar/
 # Raw diagnostic payloads remain in local evidence archives.
 debug_sum/**/*.jsonl
 debug_sum/**/*.tsv
+
+# docs为每次和agent对话生成的log文档
+docs/
